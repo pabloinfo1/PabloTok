@@ -216,7 +216,9 @@ function defaultRoomState(roomCode = "") {
     allFriends: [],
     availableYears: [],
     dataset: [],
+    backupPool: [],
     playedIds: [],
+    brokenIds: [],
     players: {}, // playerId -> { id, name, score, streak, maxStreak, exactHits, fastestCorrectMs, colorIndex, joinedAt }
     batch: [], // Array de rondas seleccionadas para la tanda actual
     currentRoundIndex: -1,
@@ -268,10 +270,16 @@ export class GameRoom extends DurableObject {
     if (Array.isArray(map.dataset)) {
       this.stateData.dataset = map.dataset;
     }
+    if (Array.isArray(map.backupPool)) {
+      this.stateData.backupPool = map.backupPool;
+    }
+    if (!Array.isArray(this.stateData.brokenIds)) {
+      this.stateData.brokenIds = [];
+    }
   }
 
   saveCoreState() {
-    const { dataset, ...core } = this.stateData;
+    const { dataset, backupPool, ...core } = this.stateData;
     this.ctx.storage.sql.exec(
       "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
       "roomState",
@@ -284,6 +292,11 @@ export class GameRoom extends DurableObject {
       "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
       "dataset",
       JSON.stringify(this.stateData.dataset)
+    );
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
+      "backupPool",
+      JSON.stringify(this.stateData.backupPool || [])
     );
   }
 
@@ -403,19 +416,39 @@ export class GameRoom extends DurableObject {
   }
 
   /**
-   * Filtra el dataset según configuración activa y excluye IDs ya jugados (`playedIds`).
+   * Filtra el dataset (y/o backupPool) según configuración activa y excluye IDs ya jugados (`playedIds`)
+   * o marcados como no disponibles (`brokenIds`).
    */
-  getEligibleItems(configOverride = null) {
+  getEligibleItems(configOverride = null, options = {}) {
     const cfg = configOverride || this.stateData.config;
     const activeSet = new Set(cfg.activePlayers || []);
     if (activeSet.size === 0) return [];
 
-    const playedSet = new Set(this.stateData.playedIds);
+    const source = options.source || "all"; // "dataset" | "backup" | "all"
+    const onlyType = options.onlyType || null;
+    const extraExclude = options.extraExcludeIds || null;
+
+    const playedSet = new Set(this.stateData.playedIds || []);
+    const brokenSet = new Set(this.stateData.brokenIds || []);
     const yearFilter = cfg.yearFilter && cfg.yearFilter !== "all" ? Number(cfg.yearFilter) : null;
+
+    const sourceItems =
+      source === "dataset"
+        ? this.stateData.dataset || []
+        : source === "backup"
+          ? this.stateData.backupPool || []
+          : [...(this.stateData.dataset || []), ...(this.stateData.backupPool || [])];
+
+    const seenIds = new Set();
     const eligible = [];
 
-    for (const item of this.stateData.dataset) {
-      if (!item || !item.id || playedSet.has(item.id)) continue;
+    for (const item of sourceItems) {
+      if (!item || !item.id) continue;
+      if (seenIds.has(item.id)) continue;
+      seenIds.add(item.id);
+      if (playedSet.has(item.id) || brokenSet.has(item.id)) continue;
+      if (extraExclude && extraExclude.has(item.id)) continue;
+      if (onlyType && item.type !== onlyType) continue;
 
       if (item.type === "collection" && !cfg.includeCollections) continue;
       if (item.type === "sound" && !cfg.includeSounds) continue;
@@ -532,7 +565,14 @@ export class GameRoom extends DurableObject {
    * - Resto con vídeos aleatorios sin repetir ningún ID de playedIds.
    */
   selectSmartBatch(count) {
-    const eligible = this.getEligibleItems();
+    // Priorizar el pool principal (`dataset`) y completar con `backupPool` solo si hace falta
+    const primaryEligible = this.getEligibleItems(null, { source: "dataset" });
+    let eligible = primaryEligible;
+    if (primaryEligible.length < count) {
+      const primaryIds = new Set(primaryEligible.map((i) => i.id));
+      const backupEligible = this.getEligibleItems(null, { source: "backup", extraExcludeIds: primaryIds });
+      eligible = [...primaryEligible, ...backupEligible];
+    }
     if (eligible.length === 0) return [];
 
     const targetCount = Math.min(count, eligible.length);
@@ -595,6 +635,132 @@ export class GameRoom extends DurableObject {
 
     // Mezclar orden final para que las rondas especiales y x2 sorprendan
     return shuffleInPlace(chosen);
+  }
+
+  /**
+   * Busca un sustituto válido inmediato para un ítem roto sin repetir nada de
+   * playedIds, brokenIds ni rondas ya planificadas en la tanda actual.
+   * Prioridad:
+   *  1) backupPool del mismo tipo
+   *  2) dataset del mismo tipo
+   *  3) backupPool de cualquier tipo activo
+   *  4) dataset de cualquier tipo activo
+   */
+  findReplacementItem(brokenRound) {
+    const queuedIds = new Set((this.stateData.batch || []).map((r) => r && r.id).filter(Boolean));
+    const preferredType = brokenRound?.type || null;
+
+    const searchSteps = [];
+    if (preferredType) {
+      searchSteps.push({ source: "backup", onlyType: preferredType });
+      searchSteps.push({ source: "dataset", onlyType: preferredType });
+    }
+    searchSteps.push({ source: "backup", onlyType: null });
+    searchSteps.push({ source: "dataset", onlyType: null });
+
+    for (const step of searchSteps) {
+      const candidates = this.getEligibleItems(null, {
+        source: step.source,
+        onlyType: step.onlyType,
+        extraExcludeIds: queuedIds,
+      });
+      if (candidates.length === 0) continue;
+
+      // Si el ítem roto era Superfavorito, intentar mantener el factor x2 si hay alguno disponible
+      if (brokenRound?.isSuperFavorite) {
+        const superCandidates = candidates.filter((c) => c.isSuperFavorite);
+        if (superCandidates.length > 0) {
+          return superCandidates[cryptoRandomInt(superCandidates.length)];
+        }
+      }
+      return candidates[cryptoRandomInt(candidates.length)];
+    }
+
+    return null;
+  }
+
+  /**
+   * Sustituye en caliente el ítem roto de la ronda activa sin perder el número de ronda
+   * ni puntuar erróneamente sobre el elemento caído.
+   */
+  async replaceBrokenCurrentRound(itemId, reason = "unavailable", auto = false) {
+    if (this.stateData.phase !== "round") return;
+    const currentRound = this.stateData.batch[this.stateData.currentRoundIndex];
+    if (!currentRound) return;
+
+    // Ignorar avisos duplicados o tardíos que no correspondan al ítem activo
+    if (itemId && currentRound.id !== itemId) return;
+
+    await this.ctx.storage.deleteAlarm();
+
+    if (!this.stateData.playedIds.includes(currentRound.id)) {
+      this.stateData.playedIds.push(currentRound.id);
+    }
+    if (!Array.isArray(this.stateData.brokenIds)) {
+      this.stateData.brokenIds = [];
+    }
+    if (!this.stateData.brokenIds.includes(currentRound.id)) {
+      this.stateData.brokenIds.push(currentRound.id);
+    }
+
+    // Descartar votos parciales de la ronda rota
+    this.stateData.currentVotes = {};
+    this.stateData.lastReveal = null;
+
+    const replacement = this.findReplacementItem(currentRound);
+    if (!replacement) {
+      // Sin sustitutos disponibles: retirar esta ronda de la tanda y continuar con el resto o ir al podio
+      this.stateData.batch.splice(this.stateData.currentRoundIndex, 1);
+      this.saveCoreState();
+
+      this.broadcastToHosts({
+        type: "ERROR",
+        code: "NO_REPLACEMENT_AVAILABLE",
+        message: "El contenido no estaba disponible y no quedan sustitutos con los filtros activos.",
+      });
+
+      if (this.stateData.currentRoundIndex < this.stateData.batch.length) {
+        await this.startRound(this.stateData.currentRoundIndex);
+      } else {
+        await this.enterPodium();
+      }
+      return;
+    }
+
+    // Sustituir in-place manteniendo el mismo número de ronda (ej. Ronda 2 / 5)
+    this.stateData.batch[this.stateData.currentRoundIndex] = replacement;
+    if (!this.stateData.playedIds.includes(replacement.id)) {
+      this.stateData.playedIds.push(replacement.id);
+    }
+
+    const durationMs = Math.max(10, Number(this.stateData.config.roundDuration) || 30) * 1000;
+    const now = Date.now();
+    this.stateData.roundStartedAt = now;
+    this.stateData.roundEndsAt = now + durationMs;
+    this.stateData.roundHintAt = now + Math.floor(durationMs / 2);
+    this.stateData.hintSent = false;
+
+    this.saveCoreState();
+    await this.ctx.storage.setAlarm(this.stateData.roundHintAt);
+
+    const sanitized = this.sanitizeRoundForClient(replacement);
+    const connectedIds = this.getConnectedPlayerIds();
+
+    this.broadcastToAll({
+      type: "ROUND_REPLACED",
+      batchNumber: this.stateData.batchNumber,
+      roundNumber: this.stateData.currentRoundIndex + 1,
+      totalRounds: this.stateData.batch.length,
+      replacedItemId: currentRound.id,
+      replacedType: currentRound.type,
+      reason: String(reason || "unavailable"),
+      autoReplaced: Boolean(auto),
+      round: sanitized,
+      candidates: this.stateData.config.activePlayers,
+      totalConnected: connectedIds.size,
+      brokenCount: this.stateData.brokenIds.length,
+      remainingPoolCount: this.getEligibleItems().length,
+    });
   }
 
   sanitizeRoundForClient(round) {
@@ -961,6 +1127,9 @@ export class GameRoom extends DurableObject {
     if (Array.isArray(payload.items)) {
       this.stateData.dataset = payload.items;
     }
+    if (Array.isArray(payload.backupItems)) {
+      this.stateData.backupPool = payload.backupItems;
+    }
     if (Array.isArray(payload.allFriends)) {
       this.stateData.allFriends = payload.allFriends;
     } else if (Array.isArray(payload.players)) {
@@ -1033,6 +1202,13 @@ export class GameRoom extends DurableObject {
       case "SKIP_TO_REVEAL": {
         if (this.stateData.phase === "round") {
           await this.revealCurrentRound("host_skip");
+        }
+        return;
+      }
+
+      case "SKIP_BROKEN_ITEM": {
+        if (this.stateData.phase === "round") {
+          await this.replaceBrokenCurrentRound(data.itemId || null, data.reason || "unavailable", Boolean(data.auto));
         }
         return;
       }
@@ -1122,6 +1298,11 @@ export class GameRoom extends DurableObject {
     if (data.type === "SUBMIT_VOTE") {
       if (this.stateData.phase !== "round") {
         this.safeSend(ws, { type: "ERROR", code: "NOT_VOTING", message: "La ronda ya se ha cerrado." });
+        return;
+      }
+      const activeRound = this.stateData.batch[this.stateData.currentRoundIndex];
+      if (data.roundId && activeRound && data.roundId !== activeRound.id) {
+        // Voto en vuelo correspondiente a un vídeo recién sustituido: ignorar silenciosamente
         return;
       }
       const playerId = att.playerId;

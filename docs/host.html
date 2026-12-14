@@ -192,18 +192,31 @@
 
       <div class="round-stage-grid">
         <div class="media-stage">
+          <!-- Aviso sutil cuando un vídeo o sonido no disponible ha sido sustituido -->
+          <div id="stage-replaced-notice" class="replaced-notice hidden" role="status" aria-live="polite"></div>
+
           <!-- Reproductor embebido TikTok (para rondas de vídeo) -->
           <div id="stage-video-container" class="video-wrapper hidden">
-            <a
-              id="stage-open-tiktok"
-              class="open-tiktok-btn"
-              href="#"
-              target="_blank"
-              rel="noopener noreferrer"
-              title="Abrir en TikTok en una nueva pestaña si el embed falla"
-            >
-              ↗ Abrir en TikTok
-            </a>
+            <div class="video-overlay-actions">
+              <a
+                id="stage-open-tiktok"
+                class="open-tiktok-btn"
+                href="#"
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Abrir en TikTok en una nueva pestaña si el embed falla"
+              >
+                ↗ Abrir en TikTok
+              </a>
+              <button
+                type="button"
+                id="stage-skip-broken-video"
+                class="skip-broken-btn"
+                title="Marcar vídeo como no disponible y sustituirlo al instante sin perder la ronda"
+              >
+                ⏭️ Falló / Saltar
+              </button>
+            </div>
             <iframe
               id="stage-tiktok-iframe"
               title="Reproductor de vídeo de TikTok"
@@ -220,15 +233,25 @@
             <div id="stage-sound-bars" class="sound-bars hidden" aria-hidden="true">
               <span></span><span></span><span></span><span></span><span></span><span></span>
             </div>
-            <a
-              id="stage-prompt-link"
-              class="btn btn-cyan hidden"
-              href="#"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              ↗ Escuchar sonido en TikTok
-            </a>
+            <div class="prompt-card-actions">
+              <a
+                id="stage-prompt-link"
+                class="btn btn-cyan hidden"
+                href="#"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                ↗ Escuchar sonido en TikTok
+              </a>
+              <button
+                type="button"
+                id="stage-skip-broken-prompt"
+                class="btn btn-ghost btn-sm skip-broken-prompt-btn hidden"
+                title="Marcar sonido como no disponible y sustituirlo sin perder la ronda"
+              >
+                ⏭️ Falló / Saltar
+              </button>
+            </div>
           </div>
 
           <!-- Pista dinámica a mitad del temporizador -->

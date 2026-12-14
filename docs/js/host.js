@@ -7,6 +7,9 @@
   const SESSION_ROOM_KEY = "pablotok_host_room";
   const SESSION_TOKEN_KEY = "pablotok_host_token";
 
+  const MEDIA_LOAD_TIMEOUT_MS = 6000;
+  const MAX_CONSECUTIVE_AUTO_SKIPS = 3;
+
   const state = {
     dataset: null,
     roomCode: null,
@@ -16,6 +19,11 @@
     reconnectAttempts: 0,
     heartbeatTimer: null,
     timerInterval: null,
+    mediaWatchTimer: null,
+    mediaWatchToken: 0,
+    replacedNoticeTimer: null,
+    brokenSkipSentForId: null,
+    consecutiveAutoSkips: 0,
     phase: "lobby",
     config: {
       activePlayers: [],
@@ -86,6 +94,7 @@
     skipRevealBtn: document.getElementById("skip-reveal-btn"),
     stageVideoContainer: document.getElementById("stage-video-container"),
     stageOpenTiktok: document.getElementById("stage-open-tiktok"),
+    stageSkipBrokenVideo: document.getElementById("stage-skip-broken-video"),
     stageTiktokIframe: document.getElementById("stage-tiktok-iframe"),
     stagePromptCard: document.getElementById("stage-prompt-card"),
     stagePromptIcon: document.getElementById("stage-prompt-icon"),
@@ -93,6 +102,8 @@
     stagePromptText: document.getElementById("stage-prompt-text"),
     stageSoundBars: document.getElementById("stage-sound-bars"),
     stagePromptLink: document.getElementById("stage-prompt-link"),
+    stageSkipBrokenPrompt: document.getElementById("stage-skip-broken-prompt"),
+    stageReplacedNotice: document.getElementById("stage-replaced-notice"),
     stageHintBanner: document.getElementById("stage-hint-banner"),
     stageCandidatesList: document.getElementById("stage-candidates-list"),
 
@@ -146,7 +157,155 @@
     }
   }
 
+  function clearMediaWatch() {
+    state.mediaWatchToken += 1;
+    if (state.mediaWatchTimer) {
+      clearTimeout(state.mediaWatchTimer);
+      state.mediaWatchTimer = null;
+    }
+    els.stageTiktokIframe.onload = null;
+    els.stageTiktokIframe.onerror = null;
+  }
+
+  function hideReplacedNotice() {
+    if (state.replacedNoticeTimer) {
+      clearTimeout(state.replacedNoticeTimer);
+      state.replacedNoticeTimer = null;
+    }
+    els.stageReplacedNotice.classList.add("hidden");
+    els.stageReplacedNotice.textContent = "";
+  }
+
+  function showReplacedNotice(text) {
+    if (state.replacedNoticeTimer) {
+      clearTimeout(state.replacedNoticeTimer);
+    }
+    els.stageReplacedNotice.textContent = text;
+    els.stageReplacedNotice.classList.remove("hidden");
+    state.replacedNoticeTimer = setTimeout(() => {
+      els.stageReplacedNotice.classList.add("hidden");
+      state.replacedNoticeTimer = null;
+    }, 4800);
+  }
+
+  function requestSkipBrokenItem(itemId, reason = "manual_skip", auto = false) {
+    if (state.phase !== "round" || !state.currentRound) return;
+    const targetId = itemId || state.currentRound.id;
+    if (!targetId || state.currentRound.id !== targetId) return;
+    if (state.brokenSkipSentForId === targetId) return;
+
+    if (auto) {
+      if (state.consecutiveAutoSkips >= MAX_CONSECUTIVE_AUTO_SKIPS) {
+        cfg.showToast(
+          "Varios vídeos tardaron en cargar. Usa «↗ Abrir en TikTok» o pulsa «⏭️ Falló / Saltar».",
+          "info",
+          4500
+        );
+        return;
+      }
+      state.consecutiveAutoSkips += 1;
+    } else {
+      state.consecutiveAutoSkips = 0;
+    }
+
+    state.brokenSkipSentForId = targetId;
+    clearMediaWatch();
+    sendWs({
+      type: "SKIP_BROKEN_ITEM",
+      itemId: targetId,
+      reason,
+      auto: Boolean(auto),
+    });
+  }
+
+  function watchVideoEmbed(round) {
+    clearMediaWatch();
+    const watchToken = state.mediaWatchToken;
+    const targetId = round.id;
+    let iframeLoaded = false;
+
+    els.stageTiktokIframe.onload = () => {
+      if (watchToken !== state.mediaWatchToken) return;
+      if (state.phase !== "round" || state.currentRound?.id !== targetId) return;
+      iframeLoaded = true;
+      if (state.mediaWatchTimer) {
+        clearTimeout(state.mediaWatchTimer);
+        state.mediaWatchTimer = null;
+      }
+      // Si tras cargar no llega ningún postMessage de error en 1.5s, reiniciamos contador de autosaltos
+      setTimeout(() => {
+        if (watchToken === state.mediaWatchToken && state.phase === "round" && state.currentRound?.id === targetId) {
+          state.consecutiveAutoSkips = 0;
+        }
+      }, 1500);
+    };
+
+    els.stageTiktokIframe.onerror = () => {
+      if (watchToken !== state.mediaWatchToken) return;
+      requestSkipBrokenItem(targetId, "embed_error", true);
+    };
+
+    // Temporizador de comprobación (6s) por si el iframe queda bloqueado o no responde
+    state.mediaWatchTimer = setTimeout(() => {
+      if (watchToken !== state.mediaWatchToken) return;
+      if (state.phase !== "round" || state.currentRound?.id !== targetId) return;
+      if (!iframeLoaded) {
+        requestSkipBrokenItem(targetId, "embed_timeout", true);
+      }
+    }, MEDIA_LOAD_TIMEOUT_MS);
+  }
+
+  function handleTikTokPostMessage(event) {
+    if (state.phase !== "round" || !state.currentRound || state.currentRound.type !== "video") return;
+    if (!event.origin || event.origin === "null") return;
+    let originHost = "";
+    try {
+      originHost = new URL(event.origin).hostname;
+    } catch {
+      return;
+    }
+    if (!/(^|\.)tiktok(v)?\.com$/i.test(originHost)) return;
+
+    let payload = event.data;
+    if (typeof payload === "string") {
+      try {
+        payload = JSON.parse(payload);
+      } catch {
+        // Algunos mensajes pueden ser texto plano
+      }
+    }
+
+    const rawText = typeof payload === "string" ? payload.toLowerCase() : JSON.stringify(payload || "").toLowerCase();
+    const msgType = typeof payload === "object" && payload ? String(payload.type || payload.event || "").toLowerCase() : "";
+
+    const isExplicitError =
+      msgType === "onerror" ||
+      msgType === "error" ||
+      msgType === "onvideoerror" ||
+      (msgType === "onstatechange" && payload && (payload.value === -1 || String(payload.value).toLowerCase() === "error")) ||
+      rawText.includes("currently unavailable") ||
+      rawText.includes("video_unavailable") ||
+      rawText.includes("not_found");
+
+    if (isExplicitError) {
+      requestSkipBrokenItem(state.currentRound.id, "embed_player_error", true);
+      return;
+    }
+
+    if (
+      msgType === "onplayerready" ||
+      (msgType === "onstatechange" && payload && (payload.value === 1 || payload.value === 2))
+    ) {
+      state.consecutiveAutoSkips = 0;
+      if (state.mediaWatchTimer) {
+        clearTimeout(state.mediaWatchTimer);
+        state.mediaWatchTimer = null;
+      }
+    }
+  }
+
   function stopIframePlayback() {
+    clearMediaWatch();
     // Detiene el sonido/reproducción del iframe de TikTok al cambiar de vista
     if (els.stageTiktokIframe.src && els.stageTiktokIframe.src !== "about:blank") {
       els.stageTiktokIframe.src = "about:blank";
@@ -163,6 +322,7 @@
     if (phase !== "round") {
       stopRoundTimer();
       stopIframePlayback();
+      hideReplacedNotice();
     }
   }
 
@@ -280,7 +440,11 @@
     const yearFilter = state.config.yearFilter !== "all" ? Number(state.config.yearFilter) : null;
     let count = 0;
 
-    for (const item of state.dataset.items) {
+    const allLocalItems = [
+      ...(state.dataset.items || []),
+      ...(Array.isArray(state.dataset.backupItems) ? state.dataset.backupItems : []),
+    ];
+    for (const item of allLocalItems) {
       if (item.type === "collection" && !state.config.includeCollections) continue;
       if (item.type === "sound" && !state.config.includeSounds) continue;
       if (item.type === "location" && !state.config.includeLocations) continue;
@@ -435,6 +599,7 @@
       },
       body: JSON.stringify({
         items: state.dataset.items,
+        backupItems: Array.isArray(state.dataset.backupItems) ? state.dataset.backupItems : [],
         allFriends: state.dataset.players || [],
         years: state.dataset.years || [],
         config: state.config,
@@ -590,9 +755,27 @@
       }
 
       case "ROUND_START": {
+        state.consecutiveAutoSkips = 0;
         state.playedCount += 1;
         updatePlayedPill();
         renderRoundStart(msg);
+        return;
+      }
+
+      case "ROUND_REPLACED": {
+        state.playedCount += 1;
+        updatePlayedPill();
+        const typeNoun =
+          msg.replacedType === "sound"
+            ? "Sonido"
+            : msg.replacedType === "video"
+              ? "Vídeo"
+              : "Contenido";
+        const noticeText = msg.autoReplaced
+          ? `⚠️ ${typeNoun} no disponible — sustituido automáticamente sin perder la ronda`
+          : `⏭️ ${typeNoun} marcado como no disponible — mostrando otro en esta misma ronda`;
+        showReplacedNotice(noticeText);
+        renderRoundStart(msg, { preserveReplacedNotice: true });
         return;
       }
 
@@ -674,13 +857,17 @@
   }
 
   // ---------- Renderizado de Ronda Activa ----------
-  function renderRoundStart(msg) {
+  function renderRoundStart(msg, options = {}) {
     const round = msg.round;
     state.currentRound = round;
     state.roundNumber = msg.roundNumber;
     state.totalRounds = msg.totalRounds;
+    state.brokenSkipSentForId = null;
 
     setPhaseView("round");
+    if (!options.preserveReplacedNotice) {
+      hideReplacedNotice();
+    }
 
     els.roundCounterBadge.textContent = `Ronda ${msg.roundNumber} / ${msg.totalRounds}`;
     els.roundSuperfavBadge.classList.toggle("hidden", !round.isSuperFavorite);
@@ -706,12 +893,14 @@
     // Mostrar reproductor embebido o tarjeta visual según tipo
     if (round.type === "video" && round.videoId) {
       els.stagePromptCard.classList.add("hidden");
+      els.stageSkipBrokenPrompt.classList.add("hidden");
       els.stageVideoContainer.classList.remove("hidden");
       els.stageVideoContainer.classList.toggle("superfav", Boolean(round.isSuperFavorite));
 
       const embedSrc = round.embedUrl || `https://www.tiktok.com/embed/v2/${round.videoId}`;
       const shareUrl = round.url || `https://www.tiktokv.com/share/video/${round.videoId}/`;
       els.stageOpenTiktok.href = shareUrl;
+      watchVideoEmbed(round);
       els.stageTiktokIframe.src = embedSrc;
     } else {
       stopIframePlayback();
@@ -719,6 +908,7 @@
       els.stagePromptCard.classList.remove("hidden");
       els.stageSoundBars.classList.add("hidden");
       els.stagePromptLink.classList.add("hidden");
+      els.stageSkipBrokenPrompt.classList.add("hidden");
 
       if (round.type === "collection") {
         els.stagePromptIcon.textContent = "📁";
@@ -733,9 +923,13 @@
         els.stagePromptKicker.textContent = "¿Quién guardó este sonido?";
         els.stagePromptText.textContent = round.title || "Sonido de TikTok";
         els.stageSoundBars.classList.remove("hidden");
+        els.stageSkipBrokenPrompt.classList.remove("hidden");
         if (round.url) {
           els.stagePromptLink.href = round.url;
           els.stagePromptLink.classList.remove("hidden");
+        } else {
+          // Sonido sin URL válida: sustituir automáticamente
+          setTimeout(() => requestSkipBrokenItem(round.id, "sound_missing_url", true), 300);
         }
       }
     }
@@ -1053,6 +1247,32 @@
     els.skipRevealBtn.addEventListener("click", () => {
       sendWs({ type: "SKIP_TO_REVEAL" });
     });
+
+    // Abrir en TikTok (respaldo) NO marca el vídeo como roto; además cancela el timeout automático
+    els.stageOpenTiktok.addEventListener("click", () => {
+      clearMediaWatch();
+      state.consecutiveAutoSkips = 0;
+    });
+
+    els.stagePromptLink.addEventListener("click", () => {
+      clearMediaWatch();
+      state.consecutiveAutoSkips = 0;
+    });
+
+    // Botón rápido discreto "⏭️ Falló / Saltar" para vídeos y sonidos
+    els.stageSkipBrokenVideo.addEventListener("click", () => {
+      if (state.currentRound) {
+        requestSkipBrokenItem(state.currentRound.id, "manual_video_unavailable", false);
+      }
+    });
+
+    els.stageSkipBrokenPrompt.addEventListener("click", () => {
+      if (state.currentRound) {
+        requestSkipBrokenItem(state.currentRound.id, "manual_sound_unavailable", false);
+      }
+    });
+
+    window.addEventListener("message", handleTikTokPostMessage);
 
     els.nextRoundBtn.addEventListener("click", () => {
       sendWs({ type: "NEXT_ROUND" });

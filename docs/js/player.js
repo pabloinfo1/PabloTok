@@ -17,6 +17,7 @@
     heartbeatTimer: null,
     timerInterval: null,
     phase: "join",
+    currentRoundId: null,
     candidates: [],
     selectedOwners: new Set(),
     voteLocked: false,
@@ -322,6 +323,20 @@
         return;
       }
 
+      case "ROUND_REPLACED": {
+        vibrate(20);
+        renderVoteScreen({
+          roundNumber: msg.roundNumber,
+          totalRounds: msg.totalRounds,
+          round: msg.round,
+          candidates: msg.candidates || [],
+          myVote: null,
+        });
+        updateHeaderBadges();
+        cfg.showToast("🔄 Contenido no disponible — sustituido por otro en esta ronda.", "info", 3200);
+        return;
+      }
+
       case "ROUND_HINT": {
         if (msg.hint && msg.hint.label) {
           els.voteHint.textContent = msg.hint.label;
@@ -393,6 +408,7 @@
   // ---------- Pantalla de votación multiselección ----------
   function renderVoteScreen({ roundNumber, totalRounds, round, candidates, myVote }) {
     setView("vote");
+    state.currentRoundId = round?.id || null;
     state.candidates = candidates;
     state.selectedOwners = new Set(Array.isArray(myVote) ? myVote : []);
     state.voteLocked = Boolean(myVote && myVote.length > 0);
@@ -610,6 +626,7 @@
       const selectedOwners = [...state.selectedOwners];
       const sent = sendWs({
         type: "SUBMIT_VOTE",
+        roundId: state.currentRoundId,
         selectedOwners,
       });
       if (sent) {
