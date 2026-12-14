@@ -1,0 +1,16 @@
+# Archivos personales sin procesar de TikTok (contienen datos privados como DMs o historial)
+raw_jsons/*.json
+
+# Caché local de validación oEmbed
+scripts/.oembed_cache.json
+__pycache__/
+*.pyc
+
+# Cloudflare Worker / Node
+worker/node_modules/
+worker/.wrangler/
+.dev.vars
+
+# Sistema
+.DS_Store
+Thumbs.db

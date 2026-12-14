@@ -1,0 +1,1516 @@
+import { DurableObject } from "cloudflare:workers";
+
+const ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // Sin 0/O/1/I para evitar confusiones en TV
+const ROOM_CODE_LENGTH = 4;
+const SPANISH_MONTHS = [
+  "enero",
+  "febrero",
+  "marzo",
+  "abril",
+  "mayo",
+  "junio",
+  "julio",
+  "agosto",
+  "septiembre",
+  "octubre",
+  "noviembre",
+  "diciembre",
+];
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, X-Host-Token",
+};
+
+function jsonResponse(payload, status = 200) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...CORS_HEADERS,
+    },
+  });
+}
+
+function generateRoomCode() {
+  const bytes = new Uint8Array(ROOM_CODE_LENGTH);
+  crypto.getRandomValues(bytes);
+  let code = "";
+  for (let i = 0; i < ROOM_CODE_LENGTH; i++) {
+    code += ROOM_ALPHABET[bytes[i] % ROOM_ALPHABET.length];
+  }
+  return code;
+}
+
+function cryptoRandomInt(maxExclusive) {
+  if (maxExclusive <= 1) return 0;
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  return arr[0] % maxExclusive;
+}
+
+function shuffleInPlace(array) {
+  for (let i = array.length - 1; i > 0; i--) {
+    const j = cryptoRandomInt(i + 1);
+    const tmp = array[i];
+    array[i] = array[j];
+    array[j] = tmp;
+  }
+  return array;
+}
+
+function normalizeRoomCode(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  return raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+}
+
+function sanitizePlayerName(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  return raw.trim().replace(/\s+/g, " ").slice(0, 24);
+}
+
+function formatHintLabel(round) {
+  const parts = [];
+  if (round.month && round.year && round.month >= 1 && round.month <= 12) {
+    parts.push(`${SPANISH_MONTHS[round.month - 1]} de ${round.year}`);
+  } else if (round.year) {
+    parts.push(`año ${round.year}`);
+  }
+
+  let verb = "Guardado";
+  if (round.type === "video") {
+    if (round.sources.includes("like") && !round.sources.includes("favorite")) {
+      verb = "Con Me gusta";
+    } else if (round.sources.includes("like") && round.sources.includes("favorite")) {
+      verb = "Guardado y con Me gusta";
+    }
+  } else if (round.type === "collection") {
+    verb = "Carpeta creada";
+  } else if (round.type === "sound") {
+    verb = "Sonido guardado";
+  } else if (round.type === "location") {
+    verb = "Ubicación guardada";
+  }
+
+  if (round.isMadrugada) {
+    const timePart = round.madrugadaTime ? ` (${round.madrugadaTime})` : "";
+    const datePart = parts.length ? ` en ${parts[0]}` : "";
+    return `🌙 ¡De madrugada${timePart}! ${verb}${datePart}`;
+  }
+  if (parts.length) {
+    return `💡 Pista: ${verb} en ${parts[0]}`;
+  }
+  if (round.owners.length > 1) {
+    return "💡 Pista: ¡Varios amigos coinciden en este!";
+  }
+  return `💡 Pista: ${verb} por un miembro del grupo`;
+}
+
+/**
+ * Calcula la puntuación de un jugador para una ronda con soporte de multiselección y x2.
+ */
+function scoreVote({ selectedOwners, trueOwners, isSuperFavorite, votedAt, startedAt, endsAt }) {
+  const trueSet = new Set(trueOwners);
+  const pickedList = [...new Set(Array.isArray(selectedOwners) ? selectedOwners : [])];
+  const multiplier = isSuperFavorite ? 2 : 1;
+
+  if (pickedList.length === 0) {
+    return {
+      selectedOwners: [],
+      status: "missed",
+      pointsEarned: 0,
+      basePoints: 0,
+      speedBonus: 0,
+      multiplier,
+      correctPicks: [],
+      wrongPicks: [],
+      missedPicks: [...trueSet],
+      responseTimeMs: null,
+    };
+  }
+
+  const correctPicks = pickedList.filter((name) => trueSet.has(name));
+  const wrongPicks = pickedList.filter((name) => !trueSet.has(name));
+  const missedPicks = [...trueSet].filter((name) => !pickedList.includes(name));
+
+  const durationMs = Math.max(1000, endsAt - startedAt);
+  const remainingMs = Math.max(0, Math.min(durationMs, endsAt - votedAt));
+  const speedRatio = remainingMs / durationMs;
+  const responseTimeMs = Math.max(0, votedAt - startedAt);
+
+  // Si marca a alguien que no era dueño: 0 pts (evita marcar a todos)
+  if (wrongPicks.length > 0) {
+    return {
+      selectedOwners: pickedList,
+      status: "wrong",
+      pointsEarned: 0,
+      basePoints: 0,
+      speedBonus: 0,
+      multiplier,
+      correctPicks,
+      wrongPicks,
+      missedPicks,
+      responseTimeMs,
+    };
+  }
+
+  // Acierto exacto de todos los dueños
+  if (correctPicks.length === trueSet.size) {
+    const basePoints = 1000;
+    const speedBonus = Math.round(500 * speedRatio);
+    const pointsEarned = (basePoints + speedBonus) * multiplier;
+    return {
+      selectedOwners: pickedList,
+      status: "exact",
+      pointsEarned,
+      basePoints,
+      speedBonus,
+      multiplier,
+      correctPicks,
+      wrongPicks: [],
+      missedPicks: [],
+      responseTimeMs,
+    };
+  }
+
+  // Vídeo con varios dueños y acierta solo una parte (sin fallos): puntuación proporcional
+  const ratio = correctPicks.length / trueSet.size;
+  const basePoints = Math.round(1000 * ratio);
+  const speedBonus = Math.round(500 * speedRatio * ratio);
+  const pointsEarned = (basePoints + speedBonus) * multiplier;
+  return {
+    selectedOwners: pickedList,
+    status: "partial",
+    pointsEarned,
+    basePoints,
+    speedBonus,
+    multiplier,
+    correctPicks,
+    wrongPicks: [],
+    missedPicks,
+    responseTimeMs,
+  };
+}
+
+function defaultRoomState(roomCode = "") {
+  return {
+    initialized: false,
+    roomCode,
+    hostToken: "",
+    createdAt: 0,
+    phase: "lobby", // lobby | round | reveal | podium | ended
+    batchNumber: 0,
+    totalRoundsPlayed: 0,
+    config: {
+      activePlayers: [],
+      roundsPerBatch: 10,
+      roundDuration: 30,
+      includeCollections: true,
+      includeSounds: true,
+      includeLocations: true,
+      includeSuperFavorites: true,
+      madrugadaOnly: false,
+      yearFilter: "all",
+    },
+    allFriends: [],
+    availableYears: [],
+    dataset: [],
+    playedIds: [],
+    players: {}, // playerId -> { id, name, score, streak, maxStreak, exactHits, fastestCorrectMs, colorIndex, joinedAt }
+    batch: [], // Array de rondas seleccionadas para la tanda actual
+    currentRoundIndex: -1,
+    roundStartedAt: 0,
+    roundEndsAt: 0,
+    roundHintAt: 0,
+    hintSent: false,
+    currentVotes: {}, // playerId -> { selectedOwners, votedAt }
+    lastReveal: null,
+  };
+}
+
+export class GameRoom extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.stateData = defaultRoomState();
+
+    this.ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS kv (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        )
+      `);
+      this.loadStateFromSql();
+    });
+  }
+
+  loadStateFromSql() {
+    const rows = this.ctx.storage.sql.exec("SELECT key, value FROM kv").toArray();
+    const map = {};
+    for (const row of rows) {
+      try {
+        map[row.key] = JSON.parse(row.value);
+      } catch {
+        // Ignora claves corruptas
+      }
+    }
+    if (map.roomState) {
+      this.stateData = {
+        ...defaultRoomState(),
+        ...map.roomState,
+        config: {
+          ...defaultRoomState().config,
+          ...(map.roomState.config || {}),
+        },
+      };
+    }
+    if (Array.isArray(map.dataset)) {
+      this.stateData.dataset = map.dataset;
+    }
+  }
+
+  saveCoreState() {
+    const { dataset, ...core } = this.stateData;
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
+      "roomState",
+      JSON.stringify(core)
+    );
+  }
+
+  saveDataset() {
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
+      "dataset",
+      JSON.stringify(this.stateData.dataset)
+    );
+  }
+
+  saveAll() {
+    this.saveCoreState();
+    this.saveDataset();
+  }
+
+  getConnectedPlayerIds(excludeWs = null) {
+    const connected = new Set();
+    for (const ws of this.ctx.getWebSockets()) {
+      if (excludeWs && ws === excludeWs) continue;
+      const att = ws.deserializeAttachment();
+      if (att && att.role === "player" && att.playerId) {
+        connected.add(att.playerId);
+      }
+    }
+    return connected;
+  }
+
+  getHostSockets() {
+    return this.ctx.getWebSockets("host");
+  }
+
+  getPlayerSockets(playerId = null) {
+    if (playerId) {
+      return this.ctx.getWebSockets(`player:${playerId}`);
+    }
+    return this.ctx.getWebSockets().filter((ws) => {
+      const att = ws.deserializeAttachment();
+      return att && att.role === "player";
+    });
+  }
+
+  safeSend(ws, payload) {
+    try {
+      ws.send(JSON.stringify(payload));
+    } catch {
+      // Socket cerrado o en proceso de cierre
+    }
+  }
+
+  broadcastToHosts(payload) {
+    const encoded = JSON.stringify(payload);
+    for (const ws of this.getHostSockets()) {
+      try {
+        ws.send(encoded);
+      } catch {
+        // Ignorar socket cerrado
+      }
+    }
+  }
+
+  broadcastToPlayers(payload) {
+    const encoded = JSON.stringify(payload);
+    for (const ws of this.getPlayerSockets()) {
+      try {
+        ws.send(encoded);
+      } catch {
+        // Ignorar socket cerrado
+      }
+    }
+  }
+
+  broadcastToAll(payload) {
+    const encoded = JSON.stringify(payload);
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        ws.send(encoded);
+      } catch {
+        // Ignorar socket cerrado
+      }
+    }
+  }
+
+  getPlayersList(excludeWs = null) {
+    const connectedSet = this.getConnectedPlayerIds(excludeWs);
+    return Object.values(this.stateData.players)
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        score: p.score,
+        streak: p.streak,
+        maxStreak: p.maxStreak,
+        exactHits: p.exactHits,
+        colorIndex: p.colorIndex,
+        joinedAt: p.joinedAt || 0,
+        connected: connectedSet.has(p.id),
+      }))
+      .sort((a, b) => a.joinedAt - b.joinedAt);
+  }
+
+  getLeaderboard() {
+    const connectedSet = this.getConnectedPlayerIds();
+    const list = Object.values(this.stateData.players)
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        score: p.score,
+        streak: p.streak,
+        maxStreak: p.maxStreak,
+        exactHits: p.exactHits,
+        fastestCorrectMs: p.fastestCorrectMs,
+        colorIndex: p.colorIndex,
+        connected: connectedSet.has(p.id),
+      }))
+      .sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        if (b.exactHits !== a.exactHits) return b.exactHits - a.exactHits;
+        return a.name.localeCompare(b.name, "es");
+      });
+
+    return list.map((entry, idx) => ({
+      ...entry,
+      rank: idx + 1,
+    }));
+  }
+
+  /**
+   * Filtra el dataset según configuración activa y excluye IDs ya jugados (`playedIds`).
+   */
+  getEligibleItems(configOverride = null) {
+    const cfg = configOverride || this.stateData.config;
+    const activeSet = new Set(cfg.activePlayers || []);
+    if (activeSet.size === 0) return [];
+
+    const playedSet = new Set(this.stateData.playedIds);
+    const yearFilter = cfg.yearFilter && cfg.yearFilter !== "all" ? Number(cfg.yearFilter) : null;
+    const eligible = [];
+
+    for (const item of this.stateData.dataset) {
+      if (!item || !item.id || playedSet.has(item.id)) continue;
+
+      if (item.type === "collection" && !cfg.includeCollections) continue;
+      if (item.type === "sound" && !cfg.includeSounds) continue;
+      if (item.type === "location" && !cfg.includeLocations) continue;
+
+      const rawOwners = Array.isArray(item.owners) ? item.owners : [];
+      const effectiveOwners = rawOwners.filter((o) => activeSet.has(o));
+      if (effectiveOwners.length === 0) continue;
+
+      // Filtrar ownerDetails para reflejar solo a los amigos que juegan hoy
+      const filteredOwnerDetails = {};
+      const sourcesSet = new Set();
+      const superFavOwners = [];
+      let effectiveMadrugada = false;
+      let madrugadaTime = null;
+      let earliestDate = null;
+      let earliestYear = null;
+      let earliestMonth = null;
+      let matchesYear = yearFilter === null;
+
+      for (const owner of effectiveOwners) {
+        const od = (item.ownerDetails && item.ownerDetails[owner]) || {};
+        filteredOwnerDetails[owner] = od;
+
+        if (od.liked) sourcesSet.add("like");
+        if (od.saved) sourcesSet.add("favorite");
+        if (od.isSuperFavorite || (od.liked && od.saved)) {
+          superFavOwners.push(owner);
+        }
+        if (od.isMadrugada) {
+          effectiveMadrugada = true;
+          if (!madrugadaTime && Array.isArray(od.dates)) {
+            const mDate = od.dates.find((d) => {
+              const m = /(\d{2}):(\d{2}):(\d{2})/.exec(d);
+              if (!m) return false;
+              const h = Number(m[1]);
+              const min = Number(m[2]);
+              const s = Number(m[3]);
+              return (h >= 1 && h < 6) || (h === 6 && min === 0 && s === 0);
+            });
+            if (mDate) {
+              madrugadaTime = mDate.slice(11, 16);
+            }
+          }
+        }
+
+        const dates = Array.isArray(od.dates) && od.dates.length > 0 ? od.dates : od.earliestDate ? [od.earliestDate] : [];
+        for (const d of dates) {
+          if (!earliestDate || d < earliestDate) {
+            earliestDate = d;
+            const y = Number(d.slice(0, 4));
+            const m = Number(d.slice(5, 7));
+            if (!Number.isNaN(y)) earliestYear = y;
+            if (!Number.isNaN(m)) earliestMonth = m;
+          }
+          if (yearFilter !== null && Number(d.slice(0, 4)) === yearFilter) {
+            matchesYear = true;
+          }
+        }
+      }
+
+      // Fallback a campos de nivel raíz si no había ownerDetails
+      if (!earliestDate && item.date) {
+        earliestDate = item.date;
+        earliestYear = item.year || Number(item.date.slice(0, 4)) || null;
+        earliestMonth = item.month || Number(item.date.slice(5, 7)) || null;
+      }
+      if (!effectiveMadrugada && Object.keys(item.ownerDetails || {}).length === 0 && item.isMadrugada) {
+        effectiveMadrugada = true;
+      }
+      if (yearFilter !== null && !matchesYear && item.year && Number(item.year) === yearFilter) {
+        matchesYear = true;
+      }
+      if (!matchesYear) continue;
+      if (cfg.madrugadaOnly && !effectiveMadrugada) continue;
+
+      if (sourcesSet.size === 0 && Array.isArray(item.sources)) {
+        for (const s of item.sources) sourcesSet.add(s);
+      }
+
+      const effectiveSuperFav = Boolean(cfg.includeSuperFavorites && superFavOwners.length > 0);
+
+      eligible.push({
+        id: item.id,
+        type: item.type,
+        videoId: item.videoId || null,
+        soundId: item.soundId || null,
+        url: item.url || null,
+        embedUrl: item.embedUrl || (item.videoId ? `https://www.tiktok.com/embed/v2/${item.videoId}` : null),
+        name: item.name || null,
+        title: item.title || null,
+        authorName: item.authorName || null,
+        owners: effectiveOwners,
+        ownerDetails: filteredOwnerDetails,
+        sources: [...sourcesSet],
+        isSuperFavorite: effectiveSuperFav,
+        superFavoriteOwners: effectiveSuperFav ? superFavOwners : [],
+        date: earliestDate,
+        year: earliestYear,
+        month: earliestMonth,
+        isMadrugada: effectiveMadrugada,
+        madrugadaTime,
+      });
+    }
+
+    return eligible;
+  }
+
+  /**
+   * Selección inteligente de tanda de N rondas:
+   * - ~25% vídeos compartidos (owners.length > 1)
+   * - ~20% Superfavoritos x2 (si está activo)
+   * - ~25% rondas especiales (Carpetas / Sonidos / Ubicaciones) distribuidas equitativamente
+   * - Resto con vídeos aleatorios sin repetir ningún ID de playedIds.
+   */
+  selectSmartBatch(count) {
+    const eligible = this.getEligibleItems();
+    if (eligible.length === 0) return [];
+
+    const targetCount = Math.min(count, eligible.length);
+    const chosen = [];
+    const chosenIds = new Set();
+
+    const pickFrom = (pool, limit) => {
+      let picked = 0;
+      for (const item of pool) {
+        if (picked >= limit || chosen.length >= targetCount) break;
+        if (chosenIds.has(item.id)) continue;
+        chosen.push(item);
+        chosenIds.add(item.id);
+        picked++;
+      }
+    };
+
+    const sharedVideos = shuffleInPlace(eligible.filter((i) => i.type === "video" && i.owners.length > 1));
+    const superFavVideos = shuffleInPlace(eligible.filter((i) => i.type === "video" && i.isSuperFavorite));
+    const collections = shuffleInPlace(eligible.filter((i) => i.type === "collection"));
+    const sounds = shuffleInPlace(eligible.filter((i) => i.type === "sound"));
+    const locations = shuffleInPlace(eligible.filter((i) => i.type === "location"));
+    const regularVideos = shuffleInPlace(eligible.filter((i) => i.type === "video"));
+
+    // 1. Priorizar ~25% vídeos compartidos
+    const sharedQuota = sharedVideos.length > 0 ? Math.max(1, Math.round(targetCount * 0.25)) : 0;
+    pickFrom(sharedVideos, sharedQuota);
+
+    // 2. Priorizar ~20% Superfavoritos x2
+    if (this.stateData.config.includeSuperFavorites && superFavVideos.length > 0) {
+      const superQuota = Math.max(1, Math.round(targetCount * 0.2));
+      pickFrom(superFavVideos, superQuota);
+    }
+
+    // 3. Priorizar ~25% rondas especiales intercaladas entre los tipos activos
+    const specialBuckets = [collections, sounds, locations].filter((b) => b.length > 0);
+    if (specialBuckets.length > 0) {
+      const specialQuota = Math.max(1, Math.round(targetCount * 0.25));
+      const interleavedSpecials = [];
+      let idx = 0;
+      let added = true;
+      while (added) {
+        added = false;
+        for (const bucket of specialBuckets) {
+          if (idx < bucket.length) {
+            interleavedSpecials.push(bucket[idx]);
+            added = true;
+          }
+        }
+        idx++;
+      }
+      pickFrom(interleavedSpecials, specialQuota);
+    }
+
+    // 4. Rellenar el resto con vídeos aleatorios y luego cualquier ítem elegible restante
+    pickFrom(regularVideos, targetCount - chosen.length);
+    if (chosen.length < targetCount) {
+      pickFrom(shuffleInPlace([...eligible]), targetCount - chosen.length);
+    }
+
+    // Mezclar orden final para que las rondas especiales y x2 sorprendan
+    return shuffleInPlace(chosen);
+  }
+
+  sanitizeRoundForClient(round) {
+    if (!round) return null;
+    return {
+      id: round.id,
+      type: round.type,
+      videoId: round.videoId,
+      soundId: round.soundId,
+      url: round.url,
+      embedUrl: round.embedUrl,
+      name: round.name,
+      title: round.title,
+      authorName: round.authorName,
+      isSuperFavorite: round.isSuperFavorite,
+      roundDuration: this.stateData.config.roundDuration,
+      startedAt: this.stateData.roundStartedAt,
+      endsAt: this.stateData.roundEndsAt,
+      hintAt: this.stateData.roundHintAt,
+      hint: this.stateData.hintSent ? { label: formatHintLabel(round), isMadrugada: round.isMadrugada } : null,
+    };
+  }
+
+  buildRoomSnapshot(role, playerId = null) {
+    const currentRound =
+      this.stateData.currentRoundIndex >= 0 && this.stateData.currentRoundIndex < this.stateData.batch.length
+        ? this.stateData.batch[this.stateData.currentRoundIndex]
+        : null;
+
+    const eligibleCount = this.getEligibleItems().length;
+    const connectedPlayers = this.getPlayersList();
+    const leaderboard = this.getLeaderboard();
+
+    const snapshot = {
+      type: "ROOM_STATE",
+      roomCode: this.stateData.roomCode,
+      phase: this.stateData.phase,
+      batchNumber: this.stateData.batchNumber,
+      config: this.stateData.config,
+      allFriends: this.stateData.allFriends,
+      availableYears: this.stateData.availableYears,
+      datasetLoaded: this.stateData.dataset.length > 0,
+      availablePoolCount: eligibleCount,
+      playedCount: this.stateData.playedIds.length,
+      totalRoundsPlayed: this.stateData.totalRoundsPlayed,
+      connectedPlayers,
+      leaderboard,
+      roundNumber: this.stateData.currentRoundIndex + 1,
+      totalRounds: this.stateData.batch.length,
+      candidates: this.stateData.config.activePlayers,
+    };
+
+    if (this.stateData.phase === "round" && currentRound) {
+      snapshot.round = this.sanitizeRoundForClient(currentRound);
+      const connectedIds = this.getConnectedPlayerIds();
+      const votedIds = Object.keys(this.stateData.currentVotes);
+      snapshot.voteProgress = {
+        votedCount: votedIds.length,
+        totalConnected: connectedIds.size,
+        votedNames: votedIds.map((pid) => this.stateData.players[pid]?.name).filter(Boolean),
+      };
+      if (role === "player" && playerId) {
+        const myVote = this.stateData.currentVotes[playerId];
+        snapshot.myVote = myVote ? myVote.selectedOwners : null;
+      }
+    } else if (this.stateData.phase === "reveal" && this.stateData.lastReveal) {
+      snapshot.isLastRound = this.stateData.currentRoundIndex >= this.stateData.batch.length - 1;
+      snapshot.reveal = this.stateData.lastReveal.reveal;
+      if (role === "host") {
+        snapshot.results = this.stateData.lastReveal.results;
+      } else if (playerId) {
+        snapshot.personal = this.stateData.lastReveal.byPlayer[playerId] || null;
+      }
+    } else if (this.stateData.phase === "podium") {
+      snapshot.remainingPoolCount = eligibleCount;
+      snapshot.awards = this.computePodiumAwards();
+    }
+
+    return snapshot;
+  }
+
+  computePodiumAwards() {
+    const players = Object.values(this.stateData.players);
+    if (players.length === 0) return {};
+
+    let bestStreakPlayer = null;
+    let fastestPlayer = null;
+    let mostExactPlayer = null;
+
+    for (const p of players) {
+      if (p.maxStreak > 0 && (!bestStreakPlayer || p.maxStreak > bestStreakPlayer.value)) {
+        bestStreakPlayer = { name: p.name, value: p.maxStreak };
+      }
+      if (p.fastestCorrectMs !== null && (!fastestPlayer || p.fastestCorrectMs < fastestPlayer.valueMs)) {
+        fastestPlayer = { name: p.name, valueMs: p.fastestCorrectMs };
+      }
+      if (p.exactHits > 0 && (!mostExactPlayer || p.exactHits > mostExactPlayer.value)) {
+        mostExactPlayer = { name: p.name, value: p.exactHits };
+      }
+    }
+
+    return {
+      bestStreak: bestStreakPlayer,
+      fastest: fastestPlayer,
+      mostExact: mostExactPlayer,
+    };
+  }
+
+  async startRound(roundIndex) {
+    if (roundIndex >= this.stateData.batch.length) {
+      await this.enterPodium();
+      return;
+    }
+
+    const round = this.stateData.batch[roundIndex];
+    const durationMs = Math.max(10, Number(this.stateData.config.roundDuration) || 30) * 1000;
+    const now = Date.now();
+
+    this.stateData.phase = "round";
+    this.stateData.currentRoundIndex = roundIndex;
+    this.stateData.roundStartedAt = now;
+    this.stateData.roundEndsAt = now + durationMs;
+    this.stateData.roundHintAt = now + Math.floor(durationMs / 2);
+    this.stateData.hintSent = false;
+    this.stateData.currentVotes = {};
+    this.stateData.lastReveal = null;
+
+    if (!this.stateData.playedIds.includes(round.id)) {
+      this.stateData.playedIds.push(round.id);
+    }
+    this.stateData.totalRoundsPlayed += 1;
+
+    this.saveCoreState();
+
+    // Programar alarma para pista intermedia (50% del tiempo)
+    await this.ctx.storage.setAlarm(this.stateData.roundHintAt);
+
+    const sanitized = this.sanitizeRoundForClient(round);
+    const connectedIds = this.getConnectedPlayerIds();
+
+    this.broadcastToAll({
+      type: "ROUND_START",
+      batchNumber: this.stateData.batchNumber,
+      roundNumber: roundIndex + 1,
+      totalRounds: this.stateData.batch.length,
+      round: sanitized,
+      candidates: this.stateData.config.activePlayers,
+      totalConnected: connectedIds.size,
+    });
+  }
+
+  async revealCurrentRound(reason = "timeout") {
+    if (this.stateData.phase !== "round") return;
+    await this.ctx.storage.deleteAlarm();
+
+    const round = this.stateData.batch[this.stateData.currentRoundIndex];
+    if (!round) return;
+
+    this.stateData.phase = "reveal";
+
+    const results = [];
+    const byPlayer = {};
+
+    for (const player of Object.values(this.stateData.players)) {
+      const vote = this.stateData.currentVotes[player.id];
+      const scored = scoreVote({
+        selectedOwners: vote ? vote.selectedOwners : [],
+        trueOwners: round.owners,
+        isSuperFavorite: round.isSuperFavorite,
+        votedAt: vote ? vote.votedAt : this.stateData.roundEndsAt,
+        startedAt: this.stateData.roundStartedAt,
+        endsAt: this.stateData.roundEndsAt,
+      });
+
+      player.score += scored.pointsEarned;
+      if (scored.pointsEarned > 0) {
+        player.streak += 1;
+        if (player.streak > player.maxStreak) player.maxStreak = player.streak;
+        if (scored.status === "exact") {
+          player.exactHits += 1;
+          if (
+            scored.responseTimeMs !== null &&
+            (player.fastestCorrectMs === null || scored.responseTimeMs < player.fastestCorrectMs)
+          ) {
+            player.fastestCorrectMs = scored.responseTimeMs;
+          }
+        }
+      } else {
+        player.streak = 0;
+      }
+
+      results.push({
+        playerId: player.id,
+        name: player.name,
+        colorIndex: player.colorIndex,
+        ...scored,
+        totalScore: player.score,
+        streak: player.streak,
+      });
+    }
+
+    const leaderboard = this.getLeaderboard();
+    const rankMap = new Map(leaderboard.map((entry) => [entry.id, entry.rank]));
+    const totalPlayers = leaderboard.length;
+
+    for (const r of results) {
+      r.rank = rankMap.get(r.playerId) || totalPlayers;
+      r.totalPlayers = totalPlayers;
+      byPlayer[r.playerId] = r;
+    }
+
+    // Ordenar resultados de la ronda por puntos ganados descendente
+    results.sort((a, b) => b.pointsEarned - a.pointsEarned || b.totalScore - a.totalScore);
+
+    const revealPayload = {
+      id: round.id,
+      type: round.type,
+      name: round.name,
+      title: round.title,
+      url: round.url,
+      owners: round.owners,
+      ownerDetails: round.ownerDetails,
+      sources: round.sources,
+      isSuperFavorite: round.isSuperFavorite,
+      superFavoriteOwners: round.superFavoriteOwners,
+      date: round.date,
+      isMadrugada: round.isMadrugada,
+      madrugadaTime: round.madrugadaTime,
+      reason,
+    };
+
+    this.stateData.lastReveal = {
+      reveal: revealPayload,
+      results,
+      byPlayer,
+    };
+    this.saveCoreState();
+
+    const isLastRound = this.stateData.currentRoundIndex >= this.stateData.batch.length - 1;
+
+    // Enviar revelación completa al Host
+    this.broadcastToHosts({
+      type: "ROUND_REVEAL",
+      roundNumber: this.stateData.currentRoundIndex + 1,
+      totalRounds: this.stateData.batch.length,
+      isLastRound,
+      reveal: revealPayload,
+      results,
+      leaderboard,
+    });
+
+    // Enviar feedback personalizado a cada jugador
+    for (const ws of this.getPlayerSockets()) {
+      const att = ws.deserializeAttachment();
+      if (!att || !att.playerId) continue;
+      this.safeSend(ws, {
+        type: "ROUND_REVEAL",
+        roundNumber: this.stateData.currentRoundIndex + 1,
+        totalRounds: this.stateData.batch.length,
+        isLastRound,
+        reveal: {
+          owners: revealPayload.owners,
+          sources: revealPayload.sources,
+          isSuperFavorite: revealPayload.isSuperFavorite,
+          date: revealPayload.date,
+          isMadrugada: revealPayload.isMadrugada,
+        },
+        personal: byPlayer[att.playerId] || null,
+        leaderboard,
+      });
+    }
+  }
+
+  async enterPodium() {
+    await this.ctx.storage.deleteAlarm();
+    this.stateData.phase = "podium";
+    this.saveCoreState();
+
+    const leaderboard = this.getLeaderboard();
+    const remainingPoolCount = this.getEligibleItems().length;
+    const awards = this.computePodiumAwards();
+
+    this.broadcastToAll({
+      type: "PODIUM",
+      batchNumber: this.stateData.batchNumber,
+      leaderboard,
+      playedCount: this.stateData.playedIds.length,
+      remainingPoolCount,
+      totalRoundsPlayed: this.stateData.totalRoundsPlayed,
+      awards,
+    });
+  }
+
+  async alarm() {
+    if (this.stateData.phase !== "round") return;
+    const now = Date.now();
+    const round = this.stateData.batch[this.stateData.currentRoundIndex];
+    if (!round) return;
+
+    if (now >= this.stateData.roundEndsAt - 250) {
+      await this.revealCurrentRound("timeout");
+      return;
+    }
+
+    if (!this.stateData.hintSent && now >= this.stateData.roundHintAt - 250) {
+      this.stateData.hintSent = true;
+      this.saveCoreState();
+
+      this.broadcastToAll({
+        type: "ROUND_HINT",
+        hint: {
+          label: formatHintLabel(round),
+          isMadrugada: round.isMadrugada,
+          month: round.month,
+          year: round.year,
+        },
+      });
+      await this.ctx.storage.setAlarm(this.stateData.roundEndsAt);
+      return;
+    }
+
+    // Reprogramar al siguiente hito si la alarma despertó antes
+    const nextWake = this.stateData.hintSent ? this.stateData.roundEndsAt : this.stateData.roundHintAt;
+    if (nextWake > now) {
+      await this.ctx.storage.setAlarm(nextWake);
+    } else {
+      await this.revealCurrentRound("timeout");
+    }
+  }
+
+  applyConfigUpdate(newCfg) {
+    if (!newCfg || typeof newCfg !== "object") return;
+    const current = this.stateData.config;
+
+    if (Array.isArray(newCfg.activePlayers)) {
+      current.activePlayers = [...new Set(newCfg.activePlayers.filter((x) => typeof x === "string" && x.trim()))];
+    }
+    if (newCfg.roundsPerBatch !== undefined) {
+      const n = Number(newCfg.roundsPerBatch);
+      if (Number.isFinite(n) && n >= 1 && n <= 50) current.roundsPerBatch = Math.round(n);
+    }
+    if (newCfg.roundDuration !== undefined) {
+      const s = Number(newCfg.roundDuration);
+      if (Number.isFinite(s) && s >= 10 && s <= 120) current.roundDuration = Math.round(s);
+    }
+    for (const key of [
+      "includeCollections",
+      "includeSounds",
+      "includeLocations",
+      "includeSuperFavorites",
+      "madrugadaOnly",
+    ]) {
+      if (typeof newCfg[key] === "boolean") {
+        current[key] = newCfg[key];
+      }
+    }
+    if (newCfg.yearFilter !== undefined) {
+      current.yearFilter = String(newCfg.yearFilter);
+    }
+  }
+
+  applyDatasetPayload(payload) {
+    if (!payload || typeof payload !== "object") return;
+    if (Array.isArray(payload.items)) {
+      this.stateData.dataset = payload.items;
+    }
+    if (Array.isArray(payload.allFriends)) {
+      this.stateData.allFriends = payload.allFriends;
+    } else if (Array.isArray(payload.players)) {
+      this.stateData.allFriends = payload.players;
+    }
+    if (Array.isArray(payload.years)) {
+      this.stateData.availableYears = payload.years;
+    }
+    if (this.stateData.config.activePlayers.length === 0 && this.stateData.allFriends.length > 0) {
+      this.stateData.config.activePlayers = [...this.stateData.allFriends];
+    }
+    if (payload.config) {
+      this.applyConfigUpdate(payload.config);
+    }
+  }
+
+  async handleHostMessage(ws, data) {
+    switch (data.type) {
+      case "PING": {
+        this.safeSend(ws, { type: "PONG", ts: Date.now() });
+        return;
+      }
+
+      case "SET_DATASET": {
+        this.applyDatasetPayload(data);
+        this.saveAll();
+        this.broadcastToHosts({
+          type: "CONFIG_UPDATED",
+          config: this.stateData.config,
+          availablePoolCount: this.getEligibleItems().length,
+          playedCount: this.stateData.playedIds.length,
+          datasetLoaded: this.stateData.dataset.length > 0,
+        });
+        return;
+      }
+
+      case "UPDATE_CONFIG": {
+        this.applyConfigUpdate(data.config);
+        this.saveCoreState();
+        this.broadcastToHosts({
+          type: "CONFIG_UPDATED",
+          config: this.stateData.config,
+          availablePoolCount: this.getEligibleItems().length,
+          playedCount: this.stateData.playedIds.length,
+          datasetLoaded: this.stateData.dataset.length > 0,
+        });
+        return;
+      }
+
+      case "START_GAME": {
+        if (this.stateData.config.activePlayers.length === 0) {
+          this.safeSend(ws, { type: "ERROR", code: "NO_ACTIVE_FRIENDS", message: "Selecciona al menos un amigo en el lobby." });
+          return;
+        }
+        const batch = this.selectSmartBatch(this.stateData.config.roundsPerBatch);
+        if (batch.length === 0) {
+          this.safeSend(ws, {
+            type: "ERROR",
+            code: "EMPTY_POOL",
+            message: "No hay vídeos ni elementos disponibles con los filtros seleccionados.",
+          });
+          return;
+        }
+        this.stateData.batchNumber += 1;
+        this.stateData.batch = batch;
+        await this.startRound(0);
+        return;
+      }
+
+      case "SKIP_TO_REVEAL": {
+        if (this.stateData.phase === "round") {
+          await this.revealCurrentRound("host_skip");
+        }
+        return;
+      }
+
+      case "NEXT_ROUND": {
+        if (this.stateData.phase !== "reveal") return;
+        const nextIdx = this.stateData.currentRoundIndex + 1;
+        if (nextIdx < this.stateData.batch.length) {
+          await this.startRound(nextIdx);
+        } else {
+          await this.enterPodium();
+        }
+        return;
+      }
+
+      case "NEXT_BATCH": {
+        if (data.resetScores) {
+          for (const p of Object.values(this.stateData.players)) {
+            p.score = 0;
+            p.streak = 0;
+            p.maxStreak = 0;
+            p.exactHits = 0;
+            p.fastestCorrectMs = null;
+          }
+        }
+        if (data.roundsPerBatch) {
+          this.applyConfigUpdate({ roundsPerBatch: data.roundsPerBatch });
+        }
+        const batch = this.selectSmartBatch(this.stateData.config.roundsPerBatch);
+        if (batch.length === 0) {
+          this.safeSend(ws, {
+            type: "ERROR",
+            code: "NO_MORE_ITEMS",
+            message: "¡Ya habéis jugado todos los elementos disponibles sin repetir!",
+          });
+          return;
+        }
+        this.stateData.batchNumber += 1;
+        this.stateData.batch = batch;
+        await this.startRound(0);
+        return;
+      }
+
+      case "KICK_PLAYER": {
+        const pid = data.playerId;
+        if (!pid || !this.stateData.players[pid]) return;
+        for (const pws of this.getPlayerSockets(pid)) {
+          this.safeSend(pws, { type: "GAME_ENDED", reason: "Has sido desconectado de la sala por el anfitrión." });
+          try {
+            pws.close(4001, "Kicked by host");
+          } catch {
+            // noop
+          }
+        }
+        delete this.stateData.players[pid];
+        delete this.stateData.currentVotes[pid];
+        this.saveCoreState();
+        this.broadcastToAll({
+          type: "PLAYERS_UPDATED",
+          connectedPlayers: this.getPlayersList(),
+        });
+        return;
+      }
+
+      case "END_GAME": {
+        await this.ctx.storage.deleteAlarm();
+        this.stateData.phase = "ended";
+        this.saveCoreState();
+        this.broadcastToAll({
+          type: "GAME_ENDED",
+          reason: "El anfitrión ha terminado la partida.",
+        });
+        return;
+      }
+
+      default:
+        this.safeSend(ws, { type: "ERROR", code: "UNKNOWN_EVENT", message: `Evento desconocido: ${data.type}` });
+    }
+  }
+
+  async handlePlayerMessage(ws, att, data) {
+    if (data.type === "PING") {
+      this.safeSend(ws, { type: "PONG", ts: Date.now() });
+      return;
+    }
+
+    if (data.type === "SUBMIT_VOTE") {
+      if (this.stateData.phase !== "round") {
+        this.safeSend(ws, { type: "ERROR", code: "NOT_VOTING", message: "La ronda ya se ha cerrado." });
+        return;
+      }
+      const playerId = att.playerId;
+      if (this.stateData.currentVotes[playerId]) {
+        this.safeSend(ws, {
+          type: "VOTE_ACK",
+          selectedOwners: this.stateData.currentVotes[playerId].selectedOwners,
+          locked: true,
+        });
+        return;
+      }
+
+      const activeSet = new Set(this.stateData.config.activePlayers);
+      const rawSelection = Array.isArray(data.selectedOwners) ? data.selectedOwners : [];
+      const cleanedSelection = [...new Set(rawSelection.filter((name) => activeSet.has(name)))];
+
+      if (cleanedSelection.length === 0) {
+        this.safeSend(ws, { type: "ERROR", code: "EMPTY_VOTE", message: "Selecciona al menos a un amigo antes de confirmar." });
+        return;
+      }
+
+      this.stateData.currentVotes[playerId] = {
+        selectedOwners: cleanedSelection,
+        votedAt: Date.now(),
+      };
+      this.saveCoreState();
+
+      this.safeSend(ws, {
+        type: "VOTE_ACK",
+        selectedOwners: cleanedSelection,
+        locked: true,
+      });
+
+      const connectedIds = this.getConnectedPlayerIds();
+      const votedIds = Object.keys(this.stateData.currentVotes);
+      this.broadcastToHosts({
+        type: "VOTE_PROGRESS",
+        votedCount: votedIds.length,
+        totalConnected: connectedIds.size,
+        votedNames: votedIds.map((pid) => this.stateData.players[pid]?.name).filter(Boolean),
+      });
+
+      // Si todos los jugadores conectados han votado, revelar inmediatamente
+      if (connectedIds.size > 0) {
+        let allConnectedVoted = true;
+        for (const cid of connectedIds) {
+          if (!this.stateData.currentVotes[cid]) {
+            allConnectedVoted = false;
+            break;
+          }
+        }
+        if (allConnectedVoted) {
+          await this.revealCurrentRound("all_voted");
+        }
+      }
+    }
+  }
+
+  async webSocketMessage(ws, rawMessage) {
+    let data;
+    try {
+      const text = typeof rawMessage === "string" ? rawMessage : new TextDecoder().decode(rawMessage);
+      data = JSON.parse(text);
+    } catch {
+      this.safeSend(ws, { type: "ERROR", code: "BAD_JSON", message: "Mensaje JSON inválido." });
+      return;
+    }
+
+    if (!data || typeof data.type !== "string") return;
+    const att = ws.deserializeAttachment();
+    if (!att) return;
+
+    if (att.role === "host") {
+      await this.handleHostMessage(ws, data);
+    } else if (att.role === "player") {
+      await this.handlePlayerMessage(ws, att, data);
+    }
+  }
+
+  async webSocketClose(ws) {
+    const att = ws.deserializeAttachment();
+    try {
+      ws.close();
+    } catch {
+      // Ya cerrado
+    }
+
+    if (!att || att.role !== "player") return;
+
+    this.broadcastToAll({
+      type: "PLAYERS_UPDATED",
+      connectedPlayers: this.getPlayersList(ws),
+    });
+
+    // Comprobar si tras la desconexión ya han votado todos los jugadores restantes
+    if (this.stateData.phase === "round") {
+      const connectedIds = this.getConnectedPlayerIds(ws);
+      const votedIds = Object.keys(this.stateData.currentVotes);
+      this.broadcastToHosts({
+        type: "VOTE_PROGRESS",
+        votedCount: votedIds.length,
+        totalConnected: connectedIds.size,
+        votedNames: votedIds.map((pid) => this.stateData.players[pid]?.name).filter(Boolean),
+      });
+      if (connectedIds.size > 0) {
+        let allVoted = true;
+        for (const cid of connectedIds) {
+          if (!this.stateData.currentVotes[cid]) {
+            allVoted = false;
+            break;
+          }
+        }
+        if (allVoted) {
+          await this.revealCurrentRound("all_voted");
+        }
+      }
+    }
+  }
+
+  async webSocketError(ws) {
+    await this.webSocketClose(ws);
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+
+    // 1. Inicialización interna desde POST /create-room
+    if (url.pathname === "/internal/init" && request.method === "POST") {
+      const body = await request.json().catch(() => ({}));
+      if (this.stateData.initialized && this.stateData.phase !== "ended") {
+        const ageMs = Date.now() - (this.stateData.createdAt || 0);
+        // Si la sala sigue activa (menos de 12h), evitar colisión de código
+        if (ageMs < 12 * 60 * 60 * 1000) {
+          return jsonResponse({ ok: false, error: "ROOM_IN_USE" }, 409);
+        }
+      }
+
+      const fresh = defaultRoomState(body.roomCode);
+      fresh.initialized = true;
+      fresh.hostToken = body.hostToken || crypto.randomUUID();
+      fresh.createdAt = Date.now();
+      this.stateData = fresh;
+
+      if (body.items || body.config) {
+        this.applyDatasetPayload(body);
+      }
+      this.saveAll();
+      return jsonResponse({ ok: true, roomCode: this.stateData.roomCode, hostToken: this.stateData.hostToken });
+    }
+
+    // 2. Información pública de la sala (GET /room/:code/info)
+    if (url.pathname === "/internal/info" && request.method === "GET") {
+      return jsonResponse({
+        exists: this.stateData.initialized && this.stateData.phase !== "ended",
+        roomCode: this.stateData.roomCode,
+        phase: this.stateData.phase,
+        playerCount: this.getConnectedPlayerIds().size,
+      });
+    }
+
+    // 3. Carga HTTP del dataset para el Host (POST /room/:code/dataset)
+    if (url.pathname === "/internal/dataset" && request.method === "POST") {
+      const token = request.headers.get("X-Host-Token") || "";
+      if (!this.stateData.initialized) {
+        return jsonResponse({ ok: false, error: "ROOM_NOT_FOUND" }, 404);
+      }
+      if (this.stateData.hostToken && token !== this.stateData.hostToken) {
+        return jsonResponse({ ok: false, error: "UNAUTHORIZED_HOST" }, 403);
+      }
+      const body = await request.json().catch(() => null);
+      if (!body || !Array.isArray(body.items)) {
+        return jsonResponse({ ok: false, error: "INVALID_DATASET" }, 400);
+      }
+      this.applyDatasetPayload(body);
+      this.saveAll();
+      const eligibleCount = this.getEligibleItems().length;
+      this.broadcastToHosts({
+        type: "CONFIG_UPDATED",
+        config: this.stateData.config,
+        availablePoolCount: eligibleCount,
+        playedCount: this.stateData.playedIds.length,
+        datasetLoaded: this.stateData.dataset.length > 0,
+      });
+      return jsonResponse({
+        ok: true,
+        itemsLoaded: this.stateData.dataset.length,
+        availablePoolCount: eligibleCount,
+      });
+    }
+
+    // 4. Conexión WebSocket (/ws?room=XXXX&role=host|player...)
+    if (url.pathname === "/ws") {
+      if (request.headers.get("Upgrade") !== "websocket") {
+        return new Response("Expected WebSocket upgrade", { status: 426 });
+      }
+
+      const role = url.searchParams.get("role") || "player";
+      const roomCode = normalizeRoomCode(url.searchParams.get("room"));
+
+      if (role === "host") {
+        const providedToken = url.searchParams.get("hostToken") || "";
+        if (!this.stateData.initialized || this.stateData.phase === "ended") {
+          // Permite crear la sala directamente al abrir el WS del Host
+          const fresh = defaultRoomState(roomCode);
+          fresh.initialized = true;
+          fresh.hostToken = providedToken || crypto.randomUUID();
+          fresh.createdAt = Date.now();
+          this.stateData = fresh;
+          this.saveAll();
+        } else if (this.stateData.hostToken && providedToken && providedToken !== this.stateData.hostToken) {
+          return jsonResponse({ ok: false, error: "UNAUTHORIZED_HOST" }, 403);
+        }
+
+        const pair = new WebSocketPair();
+        const [client, server] = Object.values(pair);
+        this.ctx.acceptWebSocket(server, ["host"]);
+        server.serializeAttachment({ role: "host", connectedAt: Date.now() });
+
+        this.safeSend(server, {
+          ...this.buildRoomSnapshot("host"),
+          hostToken: this.stateData.hostToken,
+        });
+
+        return new Response(null, { status: 101, webSocket: client });
+      }
+
+      // Role === player
+      if (!this.stateData.initialized || this.stateData.phase === "ended") {
+        return jsonResponse({ ok: false, error: "ROOM_NOT_FOUND", message: "No existe ninguna sala activa con ese código." }, 404);
+      }
+
+      const name = sanitizePlayerName(url.searchParams.get("name"));
+      if (!name) {
+        return jsonResponse({ ok: false, error: "INVALID_NAME", message: "Introduce tu nombre para unirte." }, 400);
+      }
+
+      const requestedId = (url.searchParams.get("playerId") || "").trim().slice(0, 64);
+      const connectedIds = this.getConnectedPlayerIds();
+      let playerId = null;
+
+      // 1) Reconexión por playerId exacto
+      if (requestedId && this.stateData.players[requestedId]) {
+        playerId = requestedId;
+        this.stateData.players[playerId].name = name;
+      } else {
+        // 2) Buscar si ya existía alguien con ese nombre (insensible a mayúsculas)
+        const existing = Object.values(this.stateData.players).find(
+          (p) => p.name.toLowerCase() === name.toLowerCase()
+        );
+        if (existing) {
+          if (connectedIds.has(existing.id)) {
+            return jsonResponse(
+              { ok: false, error: "NAME_TAKEN", message: `Ya hay alguien conectado como "${name}". Elige otro nombre.` },
+              409
+            );
+          }
+          // Reconectar jugador que se cayó
+          playerId = existing.id;
+        }
+      }
+
+      if (!playerId) {
+        playerId = requestedId || crypto.randomUUID();
+        const colorIndex = Object.keys(this.stateData.players).length % 10;
+        this.stateData.players[playerId] = {
+          id: playerId,
+          name,
+          score: 0,
+          streak: 0,
+          maxStreak: 0,
+          exactHits: 0,
+          fastestCorrectMs: null,
+          colorIndex,
+          joinedAt: Date.now(),
+        };
+      }
+
+      // Cerrar sockets duplicados previos del mismo playerId si existieran
+      for (const oldWs of this.getPlayerSockets(playerId)) {
+        try {
+          oldWs.close(4000, "Replaced by new session");
+        } catch {
+          // noop
+        }
+      }
+
+      this.saveCoreState();
+
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.ctx.acceptWebSocket(server, [`player:${playerId}`]);
+      server.serializeAttachment({ role: "player", playerId, name });
+
+      // Enviar estado actual al jugador recién conectado
+      this.safeSend(server, {
+        ...this.buildRoomSnapshot("player", playerId),
+        playerId,
+        playerName: this.stateData.players[playerId].name,
+      });
+
+      // Notificar a Host y jugadores que la lista de conectados cambió
+      this.broadcastToAll({
+        type: "PLAYERS_UPDATED",
+        connectedPlayers: this.getPlayersList(),
+      });
+
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    return new Response("Not found", { status: 404, headers: CORS_HEADERS });
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    const url = new URL(request.url);
+
+    // Health check
+    if (url.pathname === "/" || url.pathname === "/health") {
+      return jsonResponse({
+        ok: true,
+        service: "pablotok-worker",
+        endpoints: ["POST /create-room", "POST /room/:code/dataset", "GET /room/:code/info", "GET /ws"],
+      });
+    }
+
+    // Crear nueva sala con código aleatorio de 4 caracteres
+    if (url.pathname === "/create-room" && request.method === "POST") {
+      const body = await request.json().catch(() => ({}));
+      const hostToken = crypto.randomUUID();
+
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const roomCode = generateRoomCode();
+        const stub = env.GAME_ROOMS.getByName(roomCode);
+        const initResp = await stub.fetch("https://room.internal/internal/init", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...body, roomCode, hostToken }),
+        });
+
+        if (initResp.status === 200) {
+          const data = await initResp.json();
+          return jsonResponse({
+            ok: true,
+            roomCode: data.roomCode,
+            hostToken: data.hostToken,
+          });
+        }
+      }
+
+      return jsonResponse({ ok: false, error: "COULD_NOT_ALLOCATE_ROOM" }, 503);
+    }
+
+    // Rutas /room/:code/dataset y /room/:code/info
+    const roomMatch = /^\/room\/([A-Za-z0-9]{3,6})\/(dataset|info)$/.exec(url.pathname);
+    if (roomMatch) {
+      const roomCode = normalizeRoomCode(roomMatch[1]);
+      const action = roomMatch[2];
+      const stub = env.GAME_ROOMS.getByName(roomCode);
+      const forwardUrl = `https://room.internal/internal/${action}`;
+      const headers = new Headers();
+      if (request.headers.get("Content-Type")) {
+        headers.set("Content-Type", request.headers.get("Content-Type"));
+      }
+      if (request.headers.get("X-Host-Token")) {
+        headers.set("X-Host-Token", request.headers.get("X-Host-Token"));
+      }
+
+      return stub.fetch(forwardUrl, {
+        method: request.method,
+        headers,
+        body: request.method === "POST" ? request.body : undefined,
+      });
+    }
+
+    // Enrutamiento WebSocket -> Durable Object por código de sala
+    if (url.pathname === "/ws") {
+      const roomCode = normalizeRoomCode(url.searchParams.get("room"));
+      if (!roomCode || roomCode.length < 3) {
+        return jsonResponse({ ok: false, error: "INVALID_ROOM_CODE", message: "Código de sala inválido." }, 400);
+      }
+      const stub = env.GAME_ROOMS.getByName(roomCode);
+      return stub.fetch(request);
+    }
+
+    return jsonResponse({ ok: false, error: "NOT_FOUND" }, 404);
+  },
+};

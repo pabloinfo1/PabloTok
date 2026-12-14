@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PabloTok — Pantalla Anfitrión (TV)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <div class="host-shell">
+    <!-- Barra superior -->
+    <header class="host-topbar">
+      <a class="brand" href="./index.html">
+        <span class="brand-mark">♪</span>
+        <span class="brand-title">PabloTok</span>
+      </a>
+
+      <div class="host-topbar-meta">
+        <span id="topbar-room-pill" class="badge badge-cyan hidden">Sala: ----</span>
+        <span id="topbar-played-pill" class="badge hidden">0 jugados</span>
+        <button type="button" id="host-server-btn" class="server-pill">
+          <span id="host-ws-dot" class="status-dot checking"></span>
+          <span id="host-ws-label">Conectando…</span>
+        </button>
+        <button type="button" id="host-new-room-btn" class="btn btn-ghost btn-sm">Nueva sala</button>
+      </div>
+    </header>
+
+    <!-- Banner de error / reconexión -->
+    <div id="host-error-banner" class="connection-banner hidden">
+      <div>
+        <strong id="host-error-title">Sin conexión con el Cloudflare Worker</strong>
+        <div id="host-error-desc" style="font-size: 0.88rem; color: var(--text-muted); margin-top: 4px;">
+          Asegúrate de haber iniciado el Worker o configura su URL.
+        </div>
+      </div>
+      <div style="display: flex; gap: 10px;">
+        <button type="button" id="host-config-worker-btn" class="btn btn-ghost btn-sm">Configurar URL</button>
+        <button type="button" id="host-retry-btn" class="btn btn-cyan btn-sm">Reintentar</button>
+      </div>
+    </div>
+
+    <!-- ==================== VISTA 1: LOBBY ==================== -->
+    <section id="view-lobby" class="lobby-grid">
+      <!-- Izquierda: Código gigante + Jugadores conectados -->
+      <div class="card room-hero-card">
+        <div class="room-code-box">
+          <div class="room-code-label">Código de sala · Únete desde tu móvil</div>
+          <div id="lobby-room-code" class="room-code-value">----</div>
+          <div class="room-join-url">
+            <span>Entra en</span>
+            <code id="lobby-join-url">cargando…</code>
+            <button type="button" id="copy-invite-btn" class="btn btn-ghost btn-sm">📋 Copiar enlace</button>
+          </div>
+        </div>
+
+        <div class="players-lobby-section">
+          <h3>
+            <span>Jugadores en la sala</span>
+            <span id="lobby-player-count" class="badge badge-pink">0 conectados</span>
+          </h3>
+          <div id="lobby-players-grid" class="players-grid">
+            <div class="empty-players">
+              Esperando a que tus amigos entren con el código desde sus móviles…
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Derecha: Configuración de partida -->
+      <aside class="card config-card">
+        <div class="config-group">
+          <div class="config-group-header">
+            <span class="config-group-title">¿Quién juega hoy?</span>
+            <div class="mini-links">
+              <button type="button" id="select-all-friends" class="mini-link">Todos</button>
+              <button type="button" id="select-none-friends" class="mini-link">Ninguno</button>
+            </div>
+          </div>
+          <div id="friends-checkbox-list" class="friend-checkboxes">
+            <span style="color: var(--text-dim); font-size: 0.9rem;">Cargando amigos de game_data.json…</span>
+          </div>
+        </div>
+
+        <div class="config-row-2">
+          <div class="config-group">
+            <span class="config-group-title">Rondas por tanda</span>
+            <div id="rounds-segmented" class="segmented">
+              <button type="button" class="seg-btn" data-value="5">5</button>
+              <button type="button" class="seg-btn active" data-value="10">10</button>
+              <button type="button" class="seg-btn" data-value="15">15</button>
+              <button type="button" class="seg-btn" data-value="20">20</button>
+            </div>
+          </div>
+
+          <div class="config-group">
+            <span class="config-group-title">Tiempo / ronda</span>
+            <div id="duration-segmented" class="segmented">
+              <button type="button" class="seg-btn" data-value="20">20s</button>
+              <button type="button" class="seg-btn active" data-value="30">30s</button>
+              <button type="button" class="seg-btn" data-value="45">45s</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="config-group">
+          <label class="config-group-title" for="year-filter-select">Filtrar por año</label>
+          <select id="year-filter-select" class="select">
+            <option value="all">Todos los años</option>
+          </select>
+        </div>
+
+        <div class="config-group">
+          <span class="config-group-title">Modos especiales</span>
+          <div class="toggles-list">
+            <label class="toggle-item">
+              <span>📁 Carpetas</span>
+              <span class="switch">
+                <input type="checkbox" id="toggle-collections" checked />
+                <span class="switch-slider"></span>
+              </span>
+            </label>
+
+            <label class="toggle-item">
+              <span>🎵 Sonidos</span>
+              <span class="switch">
+                <input type="checkbox" id="toggle-sounds" checked />
+                <span class="switch-slider"></span>
+              </span>
+            </label>
+
+            <label class="toggle-item">
+              <span>📍 Ubicaciones</span>
+              <span class="switch">
+                <input type="checkbox" id="toggle-locations" checked />
+                <span class="switch-slider"></span>
+              </span>
+            </label>
+
+            <label class="toggle-item">
+              <span>⭐ Superfavoritos x2</span>
+              <span class="switch">
+                <input type="checkbox" id="toggle-superfavs" checked />
+                <span class="switch-slider"></span>
+              </span>
+            </label>
+
+            <label class="toggle-item full-span">
+              <span>🌙 Modo Madrugada (01:00 – 06:00)</span>
+              <span class="switch">
+                <input type="checkbox" id="toggle-madrugada" />
+                <span class="switch-slider"></span>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div class="pool-summary">
+          <span style="color: var(--text-muted);">Disponibles con estos filtros</span>
+          <strong id="lobby-pool-count" style="color: var(--cyan);">0 ítems</strong>
+        </div>
+
+        <button type="button" id="start-game-btn" class="btn btn-primary btn-lg btn-block" disabled>
+          🚀 Empezar partida
+        </button>
+      </aside>
+    </section>
+
+    <!-- ==================== VISTA 2: RONDA ACTIVA ==================== -->
+    <section id="view-round" class="round-view hidden">
+      <div class="card round-hud">
+        <div class="round-hud-left">
+          <span id="round-counter-badge" class="badge badge-cyan">Ronda 1 / 10</span>
+          <span id="round-type-badge" class="badge">🎬 Vídeo TikTok</span>
+          <span id="round-superfav-badge" class="badge badge-gold hidden">⭐ SUPERFAVORITO x2</span>
+        </div>
+
+        <div id="round-timer-pill" class="timer-pill">30s</div>
+
+        <div class="round-hud-right">
+          <span id="round-votes-pill" class="badge badge-pink">0 / 0 votos</span>
+          <button type="button" id="skip-reveal-btn" class="btn btn-ghost btn-sm">Revelar ahora</button>
+        </div>
+      </div>
+
+      <div class="timer-bar-track">
+        <div id="round-timer-bar" class="timer-bar-fill"></div>
+      </div>
+
+      <div class="round-stage-grid">
+        <div class="media-stage">
+          <!-- Reproductor embebido TikTok (para rondas de vídeo) -->
+          <div id="stage-video-container" class="video-wrapper hidden">
+            <a
+              id="stage-open-tiktok"
+              class="open-tiktok-btn"
+              href="#"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Abrir en TikTok en una nueva pestaña si el embed falla"
+            >
+              ↗ Abrir en TikTok
+            </a>
+            <iframe
+              id="stage-tiktok-iframe"
+              title="Reproductor de vídeo de TikTok"
+              allow="encrypted-media; fullscreen"
+              allowfullscreen
+            ></iframe>
+          </div>
+
+          <!-- Tarjeta visual para Carpetas, Ubicaciones y Sonidos -->
+          <div id="stage-prompt-card" class="card prompt-card hidden">
+            <div id="stage-prompt-icon" class="prompt-card-icon">📁</div>
+            <div id="stage-prompt-kicker" class="prompt-card-kicker">¿Quién creó esta carpeta?</div>
+            <h2 id="stage-prompt-text" class="prompt-card-text">«Compartido silencioso 🤐»</h2>
+            <div id="stage-sound-bars" class="sound-bars hidden" aria-hidden="true">
+              <span></span><span></span><span></span><span></span><span></span><span></span>
+            </div>
+            <a
+              id="stage-prompt-link"
+              class="btn btn-cyan hidden"
+              href="#"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              ↗ Escuchar sonido en TikTok
+            </a>
+          </div>
+
+          <!-- Pista dinámica a mitad del temporizador -->
+          <div id="stage-hint-banner" class="hint-banner hidden"></div>
+        </div>
+
+        <!-- Lateral: participantes candidatos -->
+        <aside class="card side-candidates-card">
+          <h4>¿De quién puede ser?</h4>
+          <div id="stage-candidates-list" class="candidate-list"></div>
+          <p style="font-size: 0.82rem; color: var(--text-dim); margin: 4px 0 0; line-height: 1.45;">
+            Puedes marcar <strong>uno o varios</strong> amigos desde tu móvil si crees que es un vídeo compartido.
+          </p>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ==================== VISTA 3: REVELACIÓN ==================== -->
+    <section id="view-reveal" class="reveal-grid hidden">
+      <div class="card reveal-hero-card">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+          <span id="reveal-round-badge" class="badge badge-cyan">Resultado Ronda 1 / 10</span>
+          <div id="reveal-meta-badges" style="display: flex; gap: 8px; flex-wrap: wrap;"></div>
+        </div>
+
+        <div>
+          <div style="font-size: 0.88rem; text-transform: uppercase; letter-spacing: 0.12em; color: var(--text-muted); font-weight: 700; margin-bottom: 12px;">
+            ¡Pertenecía a…!
+          </div>
+          <div id="reveal-owners-row" class="reveal-owners-row"></div>
+        </div>
+
+        <div id="reveal-item-summary" style="font-size: 0.94rem; color: var(--text-muted);"></div>
+
+        <div>
+          <h3 style="margin: 0 0 12px; font-family: var(--font-display); font-size: 1.1rem;">Respuestas de la sala</h3>
+          <div id="reveal-results-list" class="results-list"></div>
+        </div>
+
+        <div style="display: flex; justify-content: flex-end; gap: 12px; margin-top: 4px;">
+          <button type="button" id="next-round-btn" class="btn btn-primary btn-lg">
+            Siguiente ronda →
+          </button>
+        </div>
+      </div>
+
+      <aside class="card leaderboard-card">
+        <h3 style="margin: 0; font-family: var(--font-display); font-size: 1.2rem;">🏆 Ranking en directo</h3>
+        <div id="reveal-leaderboard" class="results-list"></div>
+      </aside>
+    </section>
+
+    <!-- ==================== VISTA 4: PODIO FINAL ==================== -->
+    <section id="view-podium" class="podium-stage hidden">
+      <div style="text-align: center;">
+        <span id="podium-batch-badge" class="badge badge-gold">🏆 Fin de la tanda #1</span>
+        <h1 style="font-family: var(--font-display); font-size: clamp(2.1rem, 4.5vw, 3.3rem); margin: 10px 0 6px;">
+          Podio de PabloTok
+        </h1>
+        <p id="podium-session-meta" style="color: var(--text-muted); margin: 0;">
+          10 rondas jugadas · Quedan 40 ítems sin repetir
+        </p>
+      </div>
+
+      <div id="podium-pedestals" class="podium-pedestals"></div>
+
+      <div id="podium-awards" class="awards-row"></div>
+
+      <div class="card podium-actions-card">
+        <h3 style="margin: 0; font-family: var(--font-display); font-size: 1.1rem;">Clasificación completa</h3>
+        <div id="podium-full-ranking" class="results-list"></div>
+
+        <label class="toggle-item" style="margin-top: 6px;">
+          <span>Reiniciar puntuaciones a 0 para la nueva tanda</span>
+          <span class="switch">
+            <input type="checkbox" id="podium-reset-scores" />
+            <span class="switch-slider"></span>
+          </span>
+        </label>
+
+        <div class="podium-buttons">
+          <button type="button" id="continue-batch-btn" class="btn btn-cyan btn-lg">
+            🔁 Seguir jugando (+10 rondas sin repetir)
+          </button>
+          <button type="button" id="end-game-btn" class="btn btn-danger btn-lg">
+            Terminar partida
+          </button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Modal configuración Worker -->
+  <div id="host-worker-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="card modal-box">
+      <h3>Servidor Cloudflare Worker</h3>
+      <p style="color: var(--text-muted); font-size: 0.9rem; margin: 0 0 14px;">
+        URL del Worker que gestiona las salas y WebSockets.
+      </p>
+      <input id="host-worker-url-input" class="input" type="url" placeholder="https://pablotok-worker.tu-subdominio.workers.dev" />
+      <div class="modal-actions">
+        <button type="button" id="host-worker-cancel" class="btn btn-ghost btn-sm">Cancelar</button>
+        <button type="button" id="host-worker-save" class="btn btn-cyan btn-sm">Guardar y reconectar</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./js/config.js"></script>
+  <script src="./js/host.js"></script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+name = "pablotok-worker"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[[durable_objects.bindings]]
+name = "GAME_ROOMS"
+class_name = "GameRoom"
+
+# SQLite-backed Durable Objects (100% compatible con el plan gratuito de Cloudflare Workers)
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GameRoom"]
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true

@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PabloTok — ¿De quién es ese TikTok?</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <div class="landing-shell">
+    <header class="landing-header">
+      <a class="brand" href="./index.html">
+        <span class="brand-mark">♪</span>
+        <span class="brand-title">PabloTok</span>
+      </a>
+      <button type="button" id="open-server-modal-btn" class="server-pill" title="Configurar servidor Cloudflare Worker">
+        <span id="server-status-dot" class="status-dot checking"></span>
+        <span id="server-status-label">Comprobando servidor…</span>
+      </button>
+    </header>
+
+    <main>
+      <section class="landing-hero">
+        <span class="badge badge-cyan">🎉 TikTok Party Quiz · Tiempo Real</span>
+        <h1>
+          Adivina de quién es cada <span class="accent-cyan">TikTok</span>, <span class="accent-pink">sonido</span> o carpeta
+        </h1>
+        <p>
+          Conecta la pantalla grande en la TV o portátil y votad desde el móvil estilo Kahoot.
+          Vídeos compartidos, superfavoritos x2 y modo madrugada incluidos.
+        </p>
+      </section>
+
+      <section class="landing-grid">
+        <!-- Unirse como jugador (Móvil) -->
+        <article class="card landing-card">
+          <div>
+            <span class="badge badge-pink">📱 Mando móvil</span>
+            <h2 style="margin-top: 12px;">Unirse a una sala</h2>
+            <p>Introduce el código de 4 letras que aparece en la TV y tu nombre para empezar a votar.</p>
+          </div>
+
+          <form id="quick-join-form" class="form-stack" autocomplete="off">
+            <div>
+              <label class="field-label" for="join-room-input">Código de sala</label>
+              <input
+                id="join-room-input"
+                class="input input-code"
+                type="text"
+                maxlength="6"
+                placeholder="IBZ4"
+                required
+                aria-label="Código de sala de 4 letras"
+              />
+            </div>
+
+            <div>
+              <label class="field-label" for="join-name-input">Tu nombre</label>
+              <input
+                id="join-name-input"
+                class="input"
+                type="text"
+                maxlength="24"
+                placeholder="Ej. Sergio"
+                required
+                aria-label="Tu nombre"
+              />
+            </div>
+
+            <button type="submit" class="btn btn-primary btn-lg btn-block">
+              Entrar a la sala →
+            </button>
+          </form>
+        </article>
+
+        <!-- Crear sala como anfitrión (TV / PC) -->
+        <article class="card landing-card">
+          <div>
+            <span class="badge badge-cyan">📺 Pantalla grande (TV / PC)</span>
+            <h2 style="margin-top: 12px;">Crear sala de juego</h2>
+            <p>
+              Abre la pantalla del anfitrión para proyectar los vídeos embebidos de TikTok,
+              elegir qué amigos juegan hoy y lanzar tandas infinitas sin repetir ningún vídeo.
+            </p>
+            <div class="feature-pills">
+              <span class="badge">⭐ Superfavoritos x2</span>
+              <span class="badge">🌙 Modo Madrugada</span>
+              <span class="badge">📁 Carpetas y Sonidos</span>
+              <span class="badge">🤝 Vídeos compartidos</span>
+            </div>
+          </div>
+
+          <div class="form-stack">
+            <a href="./host.html" class="btn btn-cyan btn-lg btn-block">
+              Crear sala nueva (Host)
+            </a>
+            <p style="font-size: 0.84rem; text-align: center; color: var(--text-dim);">
+              Los datos se cargan automáticamente desde <code>/data/game_data.json</code>
+            </p>
+          </div>
+        </article>
+      </section>
+    </main>
+
+    <footer class="landing-footer">
+      <span>PabloTok · Frontend estático + Cloudflare Workers &amp; Durable Objects</span>
+      <span id="dataset-preview-badge">Cargando dataset…</span>
+    </footer>
+  </div>
+
+  <!-- Modal configuración del Worker -->
+  <div id="server-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="server-modal-title">
+    <div class="card modal-box">
+      <h3 id="server-modal-title">Servidor Cloudflare Worker</h3>
+      <p style="color: var(--text-muted); font-size: 0.92rem; margin: 0 0 16px;">
+        Indica la URL de tu Worker desplegado (o <code>http://127.0.0.1:8787</code> para pruebas locales con <code>wrangler dev</code>).
+      </p>
+      <label class="field-label" for="worker-url-input">URL del Worker</label>
+      <input
+        id="worker-url-input"
+        class="input"
+        type="url"
+        placeholder="https://pablotok-worker.tu-subdominio.workers.dev"
+      />
+      <div class="modal-actions">
+        <button type="button" id="reset-worker-btn" class="btn btn-ghost btn-sm">Restablecer</button>
+        <button type="button" id="cancel-worker-btn" class="btn btn-ghost btn-sm">Cancelar</button>
+        <button type="button" id="save-worker-btn" class="btn btn-cyan btn-sm">Guardar y probar</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./js/config.js"></script>
+  <script>
+    (function () {
+      const cfg = window.PabloTokConfig;
+      const joinForm = document.getElementById("quick-join-form");
+      const roomInput = document.getElementById("join-room-input");
+      const nameInput = document.getElementById("join-name-input");
+      const statusDot = document.getElementById("server-status-dot");
+      const statusLabel = document.getElementById("server-status-label");
+      const datasetBadge = document.getElementById("dataset-preview-badge");
+
+      const modal = document.getElementById("server-modal");
+      const workerInput = document.getElementById("worker-url-input");
+
+      roomInput.addEventListener("input", () => {
+        roomInput.value = roomInput.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+      });
+
+      joinForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const code = roomInput.value.trim().toUpperCase();
+        const name = nameInput.value.trim();
+        if (code.length < 3) {
+          cfg.showToast("Introduce un código de sala válido.", "error");
+          return;
+        }
+        if (!name) {
+          cfg.showToast("Escribe tu nombre para unirte.", "error");
+          return;
+        }
+        const params = new URLSearchParams({ room: code, name });
+        window.location.href = `./play.html?${params.toString()}`;
+      });
+
+      async function checkWorkerHealth() {
+        const base = cfg.getWorkerBaseUrl();
+        statusDot.className = "status-dot checking";
+        statusLabel.textContent = "Conectando…";
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 3500);
+          const res = await fetch(`${base}/health`, { signal: controller.signal });
+          clearTimeout(timer);
+          if (res.ok) {
+            statusDot.className = "status-dot online";
+            statusLabel.textContent = "Worker en línea";
+            return true;
+          }
+        } catch {
+          // Worker no disponible aún
+        }
+        statusDot.className = "status-dot offline";
+        statusLabel.textContent = "Configurar Worker";
+        return false;
+      }
+
+      async function checkDataset() {
+        try {
+          const res = await fetch("./data/game_data.json");
+          if (!res.ok) throw new Error();
+          const data = await res.json();
+          const nPlayers = Array.isArray(data.players) ? data.players.length : 0;
+          const nItems = Array.isArray(data.items) ? data.items.length : 0;
+          const sampleTag = data.isSampleData ? " (demo)" : "";
+          datasetBadge.textContent = `Dataset listo${sampleTag}: ${nPlayers} amigos · ${nItems} ítems`;
+        } catch {
+          datasetBadge.textContent = "Sin game_data.json — ejecuta scripts/build_data.py";
+        }
+      }
+
+      document.getElementById("open-server-modal-btn").addEventListener("click", () => {
+        workerInput.value = cfg.getWorkerBaseUrl();
+        modal.classList.remove("hidden");
+      });
+
+      document.getElementById("cancel-worker-btn").addEventListener("click", () => {
+        modal.classList.add("hidden");
+      });
+
+      document.getElementById("reset-worker-btn").addEventListener("click", () => {
+        const defaultUrl = cfg.setWorkerBaseUrl("");
+        workerInput.value = defaultUrl;
+        cfg.showToast("URL del servidor restablecida.", "info");
+      });
+
+      document.getElementById("save-worker-btn").addEventListener("click", async () => {
+        const val = workerInput.value.trim();
+        cfg.setWorkerBaseUrl(val);
+        modal.classList.add("hidden");
+        const ok = await checkWorkerHealth();
+        cfg.showToast(
+          ok ? "Conexión con el Worker verificada." : "No se pudo contactar con ese Worker todavía.",
+          ok ? "success" : "error"
+        );
+      });
+
+      modal.addEventListener("click", (e) => {
+        if (e.target === modal) modal.classList.add("hidden");
+      });
+
+      checkWorkerHealth();
+      checkDataset();
+    })();
+  </script>
+</body>
+</html>

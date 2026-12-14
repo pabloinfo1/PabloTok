@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>PabloTok — Mando Jugador</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <div class="player-shell">
+    <!-- Barra superior compacta -->
+    <header class="player-topbar">
+      <a class="brand" href="./index.html" style="gap: 8px;">
+        <span class="brand-mark" style="width: 32px; height: 32px; font-size: 1rem;">♪</span>
+        <span class="brand-title" style="font-size: 1.2rem;">PabloTok</span>
+      </a>
+      <div style="display: flex; align-items: center; gap: 8px;">
+        <span id="player-room-badge" class="badge badge-cyan hidden">----</span>
+        <span id="player-score-badge" class="badge hidden">0 pts</span>
+      </div>
+    </header>
+
+    <!-- Banner desconexión -->
+    <div id="player-reconnect-banner" class="connection-banner hidden" style="padding: 10px 14px;">
+      <span id="player-reconnect-text" style="font-size: 0.86rem;">Reconectando con la sala…</span>
+    </div>
+
+    <!-- ==================== VISTA 1: UNIRSE ==================== -->
+    <section id="pview-join" class="card player-join-card">
+      <div>
+        <span class="badge badge-pink">📱 Mando móvil</span>
+        <h1 style="font-family: var(--font-display); font-size: 1.8rem; margin: 10px 0 6px;">Únete a la partida</h1>
+        <p style="color: var(--text-muted); margin: 0; font-size: 0.94rem;">
+          Introduce el código de 4 letras que aparece en la pantalla grande.
+        </p>
+      </div>
+
+      <form id="player-join-form" class="form-stack" autocomplete="off">
+        <div>
+          <label class="field-label" for="p-room-input">Código de sala</label>
+          <input
+            id="p-room-input"
+            class="input input-code"
+            type="text"
+            maxlength="6"
+            placeholder="IBZ4"
+            required
+          />
+        </div>
+
+        <div>
+          <label class="field-label" for="p-name-input">Tu nombre</label>
+          <input
+            id="p-name-input"
+            class="input"
+            type="text"
+            maxlength="24"
+            placeholder="Ej. Adriana"
+            required
+          />
+        </div>
+
+        <button type="submit" id="p-join-submit" class="btn btn-primary btn-lg btn-block">
+          Entrar a la sala
+        </button>
+      </form>
+    </section>
+
+    <!-- ==================== VISTA 2: ESPERANDO EN LOBBY ==================== -->
+    <section id="pview-lobby" class="card player-wait-card hidden">
+      <div class="pulse-ring">🎉</div>
+      <div>
+        <h2 id="p-lobby-greeting" style="font-family: var(--font-display); font-size: 1.6rem; margin: 0 0 6px;">
+          ¡Estás dentro!
+        </h2>
+        <p style="color: var(--text-muted); margin: 0; font-size: 0.96rem;">
+          Mira a la TV. La partida empezará en cuanto el anfitrión pulse <strong>Empezar</strong>.
+        </p>
+      </div>
+
+      <div style="width: 100%; margin-top: 8px;">
+        <div class="field-label" style="text-align: center;">En la sala ahora</div>
+        <div id="p-lobby-players" class="players-grid" style="justify-content: center;"></div>
+      </div>
+
+      <button type="button" id="p-leave-btn" class="btn btn-ghost btn-sm" style="margin-top: 8px;">
+        Salir de la sala
+      </button>
+    </section>
+
+    <!-- ==================== VISTA 3: VOTACIÓN MULTISELECCIÓN ==================== -->
+    <section id="pview-vote" class="vote-view hidden">
+      <div class="card vote-header-card">
+        <div class="vote-header-row">
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+            <span id="p-round-badge" class="badge badge-cyan">Ronda 1 / 10</span>
+            <span id="p-superfav-badge" class="badge badge-gold hidden">⭐ x2</span>
+          </div>
+          <span id="p-timer-text" class="badge" style="font-family: var(--font-display); font-size: 1rem;">30s</span>
+        </div>
+
+        <div class="timer-bar-track">
+          <div id="p-timer-bar" class="timer-bar-fill"></div>
+        </div>
+
+        <h2 id="p-vote-question" class="vote-question">¿De quién es este TikTok?</h2>
+        <div id="p-vote-hint" class="hint-banner hidden" style="font-size: 0.86rem; padding: 9px 14px;"></div>
+      </div>
+
+      <!-- Cuadrícula de botones multiselección -->
+      <div id="p-vote-grid-wrapper" style="display: flex; flex-direction: column; flex: 1; gap: 12px;">
+        <div id="p-vote-grid" class="vote-grid"></div>
+
+        <div class="vote-sticky-footer">
+          <div id="p-selection-summary" class="vote-selection-summary">
+            Toca uno o varios amigos para votar
+          </div>
+          <button type="button" id="p-confirm-vote-btn" class="btn btn-primary btn-lg btn-block" disabled>
+            Confirmar voto
+          </button>
+        </div>
+      </div>
+
+      <!-- Estado bloqueado tras confirmar voto -->
+      <div id="p-vote-locked" class="card vote-locked-card hidden">
+        <div class="pulse-ring">✅</div>
+        <h3 style="font-family: var(--font-display); font-size: 1.45rem; margin: 0;">¡Voto enviado!</h3>
+        <p style="color: var(--text-muted); margin: 0; font-size: 0.94rem;">
+          Has apostado por:
+        </p>
+        <div id="p-locked-picks" style="display: flex; flex-wrap: wrap; justify-content: center; gap: 8px;"></div>
+        <p style="color: var(--text-dim); font-size: 0.86rem; margin: 6px 0 0;">
+          Esperando a que terminen los demás…
+        </p>
+      </div>
+    </section>
+
+    <!-- ==================== VISTA 4: FEEDBACK DE RONDA ==================== -->
+    <section id="pview-feedback" class="card player-feedback-card hidden">
+      <div id="p-feedback-banner" class="feedback-banner exact">
+        <div id="p-feedback-emoji" style="font-size: 2.5rem;">🎯</div>
+        <div id="p-feedback-title" style="font-family: var(--font-display); font-weight: 800; font-size: 1.35rem;">
+          ¡CLAVADO!
+        </div>
+        <div id="p-feedback-points" class="feedback-points">+1.320 pts</div>
+        <div id="p-feedback-breakdown" style="font-size: 0.88rem; color: var(--text-muted);"></div>
+      </div>
+
+      <div>
+        <div class="field-label">Dueño(s) real(es)</div>
+        <div id="p-feedback-owners" style="display: flex; flex-wrap: wrap; gap: 8px;"></div>
+      </div>
+
+      <div class="feedback-rank-box">
+        <div>
+          <div style="font-size: 0.78rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.08em;">
+            Tu posición
+          </div>
+          <div id="p-feedback-rank" style="font-family: var(--font-display); font-weight: 800; font-size: 1.35rem;">
+            #1 de 5
+          </div>
+        </div>
+        <div style="text-align: right;">
+          <div style="font-size: 0.78rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.08em;">
+            Total acumulado
+          </div>
+          <div id="p-feedback-total" style="font-family: var(--font-display); font-weight: 800; font-size: 1.35rem; color: var(--cyan);">
+            1.320 pts
+          </div>
+        </div>
+      </div>
+
+      <p style="text-align: center; color: var(--text-dim); font-size: 0.88rem; margin: 0;">
+        Mira a la TV · Esperando a la siguiente ronda…
+      </p>
+    </section>
+
+    <!-- ==================== VISTA 5: PODIO / FIN ==================== -->
+    <section id="pview-podium" class="card player-wait-card hidden">
+      <div id="p-podium-medal" style="font-size: 3.6rem;">🏆</div>
+      <h2 id="p-podium-title" style="font-family: var(--font-display); font-size: 1.8rem; margin: 0;">
+        ¡1.er puesto!
+      </h2>
+      <div id="p-podium-score" style="font-family: var(--font-display); font-size: 1.5rem; color: var(--cyan); font-weight: 800;">
+        4.200 pts
+      </div>
+      <p id="p-podium-subtitle" style="color: var(--text-muted); margin: 0; font-size: 0.94rem;">
+        ¡Fin de la tanda! Esperando si el anfitrión lanza otra ronda sin repetir…
+      </p>
+      <a href="./index.html" id="p-podium-home-btn" class="btn btn-ghost btn-sm hidden" style="margin-top: 8px;">
+        Volver al inicio
+      </a>
+    </section>
+  </div>
+
+  <script src="./js/config.js"></script>
+  <script src="./js/player.js"></script>
+</body>
+</html>
