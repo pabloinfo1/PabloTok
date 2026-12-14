@@ -863,15 +863,64 @@ button {
   background: #061316;
 }
 
-.pool-summary {
+.pool-summary,
+.pool-summary-box {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 12px 15px;
-  border-radius: 13px;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 15px;
+  border-radius: 14px;
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid var(--border);
   font-size: 0.9rem;
+}
+
+.pool-summary-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pool-breakdown {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+  font-size: 0.79rem;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.pool-chip.videos-ok {
+  background: var(--cyan-dim);
+  border-color: rgba(37, 244, 238, 0.35);
+  color: var(--cyan);
+}
+
+.pool-chip.videos-empty {
+  background: var(--pink-dim);
+  border-color: rgba(254, 44, 85, 0.45);
+  color: #ff809a;
+}
+
+.pool-warning {
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: #fde68a;
+  background: rgba(251, 191, 36, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-radius: 10px;
+  padding: 8px 10px;
 }
 
 /* ---------- Host Round Stage ---------- */

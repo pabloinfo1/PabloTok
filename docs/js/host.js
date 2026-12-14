@@ -81,7 +81,13 @@
     toggleLocations: document.getElementById("toggle-locations"),
     toggleSuperfavs: document.getElementById("toggle-superfavs"),
     toggleMadrugada: document.getElementById("toggle-madrugada"),
+    presetOnlyVideos: document.getElementById("preset-only-videos"),
     lobbyPoolCount: document.getElementById("lobby-pool-count"),
+    poolStatVideos: document.getElementById("pool-stat-videos"),
+    poolStatFolders: document.getElementById("pool-stat-folders"),
+    poolStatSounds: document.getElementById("pool-stat-sounds"),
+    poolStatLocations: document.getElementById("pool-stat-locations"),
+    lobbyPoolWarning: document.getElementById("lobby-pool-warning"),
     startGameBtn: document.getElementById("start-game-btn"),
 
     // Ronda
@@ -438,18 +444,34 @@
     if (!state.dataset) return;
     const activeSet = new Set(state.config.activePlayers);
     const yearFilter = state.config.yearFilter !== "all" ? Number(state.config.yearFilter) : null;
-    let count = 0;
+    const breakdown = {
+      total: 0,
+      videos: 0,
+      folders: 0,
+      collections: 0,
+      sounds: 0,
+      locations: 0,
+      videosRelaxed: 0,
+    };
 
+    const seen = new Set();
     const allLocalItems = [
       ...(state.dataset.items || []),
       ...(Array.isArray(state.dataset.backupItems) ? state.dataset.backupItems : []),
     ];
     for (const item of allLocalItems) {
+      if (!item || !item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      const owners = (item.owners || []).filter((o) => activeSet.has(o));
+      if (owners.length === 0) continue;
+
+      if (item.type === "video") {
+        breakdown.videosRelaxed++;
+      }
+
       if (item.type === "collection" && !state.config.includeCollections) continue;
       if (item.type === "sound" && !state.config.includeSounds) continue;
       if (item.type === "location" && !state.config.includeLocations) continue;
-      const owners = (item.owners || []).filter((o) => activeSet.has(o));
-      if (owners.length === 0) continue;
 
       let matchesMadrugada = false;
       let matchesYear = yearFilter === null;
@@ -469,24 +491,69 @@
 
       if (!matchesYear) continue;
       if (state.config.madrugadaOnly && !matchesMadrugada) continue;
-      count++;
+
+      breakdown.total++;
+      if (item.type === "video") breakdown.videos++;
+      else if (item.type === "collection") {
+        breakdown.folders++;
+        breakdown.collections++;
+      } else if (item.type === "sound") breakdown.sounds++;
+      else if (item.type === "location") breakdown.locations++;
     }
 
     // Si aún no hemos recibido conteo del servidor, mostramos la estimación local
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
-      updatePoolUI(Math.max(0, count - state.playedCount));
+      updatePoolUI(Math.max(0, breakdown.total - state.playedCount), breakdown);
     }
   }
 
-  function updatePoolUI(count) {
+  function updatePoolUI(count, breakdown = null) {
     state.availablePoolCount = count;
+    const effectivePlayable = breakdown ? Math.max(count, breakdown.videosRelaxed || 0) : count;
+
     els.lobbyPoolCount.textContent = `${count} ítem${count === 1 ? "" : "s"}`;
-    els.lobbyPoolCount.style.color = count > 0 ? "var(--cyan)" : "var(--pink)";
+    els.lobbyPoolCount.style.color = effectivePlayable > 0 ? "var(--cyan)" : "var(--pink)";
+
+    if (breakdown) {
+      const videos = breakdown.videos ?? 0;
+      const folders = breakdown.folders ?? breakdown.collections ?? 0;
+      const sounds = breakdown.sounds ?? 0;
+      const locations = breakdown.locations ?? 0;
+      const relaxedVideos = breakdown.videosRelaxed ?? videos;
+
+      els.poolStatVideos.textContent = `🎬 Vídeos listos: ${videos}`;
+      els.poolStatVideos.classList.toggle("videos-ok", videos > 0);
+      els.poolStatVideos.classList.toggle("videos-empty", videos === 0);
+
+      els.poolStatFolders.textContent = `📁 Carpetas: ${folders}`;
+      els.poolStatFolders.classList.toggle("hidden", !state.config.includeCollections && folders === 0);
+
+      els.poolStatSounds.textContent = `🎵 Sonidos: ${sounds}`;
+      els.poolStatSounds.classList.toggle("hidden", !state.config.includeSounds && sounds === 0);
+
+      els.poolStatLocations.textContent = `📍 Ubicaciones: ${locations}`;
+      els.poolStatLocations.classList.toggle("hidden", !state.config.includeLocations && locations === 0);
+
+      if (videos === 0 && state.config.activePlayers.length > 0) {
+        if (relaxedVideos > 0) {
+          els.lobbyPoolWarning.textContent =
+            `⚠️ 0 vídeos con estos filtros exactos. Al empezar se usarán automáticamente hasta ${relaxedVideos} vídeos de otros años/horarios para evitar una partida solo de carpetas.`;
+        } else {
+          els.lobbyPoolWarning.textContent =
+            "⚠️ 0 vídeos disponibles para los amigos seleccionados. Revisa el dataset (docs/data/game_data.json) o regenera con scripts/build_data.py.";
+        }
+        els.lobbyPoolWarning.classList.remove("hidden");
+      } else {
+        els.lobbyPoolWarning.classList.add("hidden");
+        els.lobbyPoolWarning.textContent = "";
+      }
+    }
+
     const canStart =
       state.ws &&
       state.ws.readyState === WebSocket.OPEN &&
       state.config.activePlayers.length > 0 &&
-      count > 0;
+      effectivePlayable > 0;
     els.startGameBtn.disabled = !canStart;
   }
 
@@ -610,7 +677,7 @@
     }
     const result = await res.json();
     if (typeof result.availablePoolCount === "number") {
-      updatePoolUI(result.availablePoolCount);
+      updatePoolUI(result.availablePoolCount, result.poolBreakdown || null);
     }
   }
 
@@ -699,7 +766,7 @@
 
         if (msg.config) applyConfigToControls(msg.config);
         renderLobbyPlayers(msg.connectedPlayers || []);
-        updatePoolUI(msg.availablePoolCount ?? 0);
+        updatePoolUI(msg.availablePoolCount ?? 0, msg.poolBreakdown || null);
 
         if (msg.phase === "round" && msg.round) {
           renderRoundStart({
@@ -746,11 +813,12 @@
         return;
       }
 
+      case "LOBBY_UPDATE":
       case "CONFIG_UPDATED": {
         if (msg.config) applyConfigToControls(msg.config);
         state.playedCount = msg.playedCount ?? state.playedCount;
         updatePlayedPill();
-        updatePoolUI(msg.availablePoolCount ?? 0);
+        updatePoolUI(msg.availablePoolCount ?? 0, msg.poolBreakdown || null);
         return;
       }
 
@@ -1236,6 +1304,15 @@
         sendConfigUpdate();
       });
     }
+
+    els.presetOnlyVideos.addEventListener("click", () => {
+      state.config.includeCollections = false;
+      state.config.includeSounds = false;
+      state.config.includeLocations = false;
+      applyConfigToControls(state.config);
+      recomputeLocalPoolPreview();
+      sendConfigUpdate();
+    });
 
     els.startGameBtn.addEventListener("click", () => {
       if (countOnlinePlayers(state.connectedPlayers) === 0) {

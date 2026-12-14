@@ -551,6 +551,7 @@ export class GameRoom extends DurableObject {
         month: earliestMonth,
         isMadrugada: effectiveMadrugada,
         madrugadaTime,
+        embedLikelyOk: item.embedLikelyOk !== false,
       });
     }
 
@@ -558,60 +559,166 @@ export class GameRoom extends DurableObject {
   }
 
   /**
-   * Selección inteligente de tanda de N rondas:
-   * - ~25% vídeos compartidos (owners.length > 1)
-   * - ~20% Superfavoritos x2 (si está activo)
-   * - ~25% rondas especiales (Carpetas / Sonidos / Ubicaciones) distribuidas equitativamente
-   * - Resto con vídeos aleatorios sin repetir ningún ID de playedIds.
+   * Calcula el conteo real de ítems disponibles por tipo según los jugadores y filtros actuales
+   * (más el respaldo de vídeos si se relajan fecha/madrugada).
    */
-  selectSmartBatch(count) {
-    // Priorizar el pool principal (`dataset`) y completar con `backupPool` solo si hace falta
-    const primaryEligible = this.getEligibleItems(null, { source: "dataset" });
-    let eligible = primaryEligible;
-    if (primaryEligible.length < count) {
-      const primaryIds = new Set(primaryEligible.map((i) => i.id));
-      const backupEligible = this.getEligibleItems(null, { source: "backup", extraExcludeIds: primaryIds });
-      eligible = [...primaryEligible, ...backupEligible];
+  getPoolBreakdown(configOverride = null) {
+    const cfg = configOverride || this.stateData.config;
+    const primaryEligible = this.getEligibleItems(cfg, { source: "dataset" });
+    const primaryIds = new Set(primaryEligible.map((i) => i.id));
+    const backupEligible = this.getEligibleItems(cfg, { source: "backup", extraExcludeIds: primaryIds });
+    const allEligible = [...primaryEligible, ...backupEligible];
+
+    let videos = 0;
+    let videosPrimary = 0;
+    let videosBackup = 0;
+    let videosLikelyOk = 0;
+    let folders = 0;
+    let sounds = 0;
+    let locations = 0;
+
+    for (const item of primaryEligible) {
+      if (item.type === "video") videosPrimary++;
     }
-    if (eligible.length === 0) return [];
+    for (const item of backupEligible) {
+      if (item.type === "video") videosBackup++;
+    }
+    for (const item of allEligible) {
+      if (item.type === "video") {
+        videos++;
+        if (item.embedLikelyOk !== false) videosLikelyOk++;
+      } else if (item.type === "collection") {
+        folders++;
+      } else if (item.type === "sound") {
+        sounds++;
+      } else if (item.type === "location") {
+        locations++;
+      }
+    }
 
-    const targetCount = Math.min(count, eligible.length);
-    const chosen = [];
-    const chosenIds = new Set();
+    const relaxedVideos = this.getEligibleItems(
+      { ...cfg, madrugadaOnly: false, yearFilter: "all" },
+      { source: "all", onlyType: "video" }
+    ).length;
 
-    const pickFrom = (pool, limit) => {
-      let picked = 0;
-      for (const item of pool) {
-        if (picked >= limit || chosen.length >= targetCount) break;
-        if (chosenIds.has(item.id)) continue;
-        chosen.push(item);
-        chosenIds.add(item.id);
-        picked++;
+    return {
+      total: allEligible.length,
+      videos,
+      videosPrimary,
+      videosBackup,
+      videosLikelyOk,
+      folders,
+      collections: folders,
+      sounds,
+      locations,
+      videosRelaxed: relaxedVideos,
+    };
+  }
+
+  /**
+   * Reúne vídeos no jugados ni rotos con relajación progresiva de filtros
+   * antes de caer jamás en rondas solo de carpetas:
+   *  1) dataset con filtros activos (priorizando embedLikelyOk=true)
+   *  2) backupPool con filtros activos
+   *  3) relajar madrugadaOnly (manteniendo año) en dataset + backupPool
+   *  4) relajar yearFilter (y luego ambos) en dataset + backupPool
+   */
+  collectVideosWithFallback(neededCount, extraExcludeIds = null) {
+    const cfg = this.stateData.config;
+    const seen = new Set(extraExcludeIds || []);
+    const collected = [];
+    let relaxedFilters = false;
+
+    const addFromPool = (items, isRelaxedTier = false) => {
+      if (collected.length >= neededCount) return;
+      const confirmed = shuffleInPlace(items.filter((i) => i.embedLikelyOk !== false && !seen.has(i.id)));
+      const uncertain = shuffleInPlace(items.filter((i) => i.embedLikelyOk === false && !seen.has(i.id)));
+      for (const item of [...confirmed, ...uncertain]) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        collected.push(item);
+        if (isRelaxedTier) relaxedFilters = true;
       }
     };
 
-    const sharedVideos = shuffleInPlace(eligible.filter((i) => i.type === "video" && i.owners.length > 1));
-    const superFavVideos = shuffleInPlace(eligible.filter((i) => i.type === "video" && i.isSuperFavorite));
-    const collections = shuffleInPlace(eligible.filter((i) => i.type === "collection"));
-    const sounds = shuffleInPlace(eligible.filter((i) => i.type === "sound"));
-    const locations = shuffleInPlace(eligible.filter((i) => i.type === "location"));
-    const regularVideos = shuffleInPlace(eligible.filter((i) => i.type === "video"));
+    // Tier 1: dataset estricto
+    addFromPool(this.getEligibleItems(cfg, { source: "dataset", onlyType: "video", extraExcludeIds: seen }), false);
+    if (collected.length >= neededCount) return { videos: collected, relaxedFilters };
 
-    // 1. Priorizar ~25% vídeos compartidos
-    const sharedQuota = sharedVideos.length > 0 ? Math.max(1, Math.round(targetCount * 0.25)) : 0;
-    pickFrom(sharedVideos, sharedQuota);
+    // Tier 2: backupPool estricto
+    addFromPool(this.getEligibleItems(cfg, { source: "backup", onlyType: "video", extraExcludeIds: seen }), false);
+    if (collected.length >= neededCount) return { videos: collected, relaxedFilters };
 
-    // 2. Priorizar ~20% Superfavoritos x2
-    if (this.stateData.config.includeSuperFavorites && superFavVideos.length > 0) {
-      const superQuota = Math.max(1, Math.round(targetCount * 0.2));
-      pickFrom(superFavVideos, superQuota);
+    // Tier 3: relajar madrugadaOnly manteniendo yearFilter
+    if (cfg.madrugadaOnly) {
+      addFromPool(
+        this.getEligibleItems(
+          { ...cfg, madrugadaOnly: false },
+          { source: "all", onlyType: "video", extraExcludeIds: seen }
+        ),
+        true
+      );
+      if (collected.length >= neededCount) return { videos: collected, relaxedFilters };
     }
 
-    // 3. Priorizar ~25% rondas especiales intercaladas entre los tipos activos
+    // Tier 4a: relajar yearFilter manteniendo madrugadaOnly
+    if (cfg.yearFilter && cfg.yearFilter !== "all") {
+      addFromPool(
+        this.getEligibleItems(
+          { ...cfg, yearFilter: "all" },
+          { source: "all", onlyType: "video", extraExcludeIds: seen }
+        ),
+        true
+      );
+      if (collected.length >= neededCount) return { videos: collected, relaxedFilters };
+    }
+
+    // Tier 4b: relajar ambos filtros temporales (siempre respetando activePlayers, playedIds y brokenIds)
+    if (cfg.madrugadaOnly && cfg.yearFilter && cfg.yearFilter !== "all") {
+      addFromPool(
+        this.getEligibleItems(
+          { ...cfg, madrugadaOnly: false, yearFilter: "all" },
+          { source: "all", onlyType: "video", extraExcludeIds: seen }
+        ),
+        true
+      );
+    }
+
+    return { videos: collected, relaxedFilters };
+  }
+
+  /**
+   * Selección inteligente de tanda de N rondas con prioridad absoluta a vídeos:
+   * - 75%–80% vídeos (o 100% si no hay rondas especiales activas) siempre que existan vídeos disponibles.
+   * - Rondas especiales (carpetas / sonidos / ubicaciones) limitadas al 20%–25% máximo, nunca desplazando vídeos.
+   * - Si faltan vídeos con los filtros estrictos, tira primero de backupPool y relaja fecha/madrugada
+   *   antes de recurrir a carpetas.
+   */
+  selectSmartBatch(count) {
+    const cfg = this.stateData.config;
+    const hasSpecialEnabled = Boolean(cfg.includeCollections || cfg.includeSounds || cfg.includeLocations);
+
+    // Máximo 20%–25% para especiales (carpetas/sonidos/ubicaciones); 75%–80% o 100% vídeos
+    const minVideoTarget = hasSpecialEnabled ? Math.ceil(count * 0.75) : count;
+    const maxSpecialSlots = hasSpecialEnabled ? Math.min(Math.floor(count * 0.25), Math.max(0, count - minVideoTarget)) : 0;
+
+    // 1. Obtener pool amplio de vídeos (con respaldo y relajación progresiva si hiciera falta)
+    const { videos: videoPool } = this.collectVideosWithFallback(count);
+
+    // 2. Obtener ítems especiales activos (solo si están habilitados)
+    const specialEligible = hasSpecialEnabled
+      ? this.getEligibleItems(cfg, { source: "all" }).filter((i) => i.type !== "video")
+      : [];
+
+    const collections = shuffleInPlace(specialEligible.filter((i) => i.type === "collection"));
+    const soundsOk = shuffleInPlace(specialEligible.filter((i) => i.type === "sound" && i.embedLikelyOk !== false));
+    const soundsUncertain = shuffleInPlace(specialEligible.filter((i) => i.type === "sound" && i.embedLikelyOk === false));
+    const sounds = [...soundsOk, ...soundsUncertain];
+    const locations = shuffleInPlace(specialEligible.filter((i) => i.type === "location"));
+
     const specialBuckets = [collections, sounds, locations].filter((b) => b.length > 0);
+    const interleavedSpecials = [];
     if (specialBuckets.length > 0) {
-      const specialQuota = Math.max(1, Math.round(targetCount * 0.25));
-      const interleavedSpecials = [];
       let idx = 0;
       let added = true;
       while (added) {
@@ -624,56 +731,126 @@ export class GameRoom extends DurableObject {
         }
         idx++;
       }
-      pickFrom(interleavedSpecials, specialQuota);
     }
 
-    // 4. Rellenar el resto con vídeos aleatorios y luego cualquier ítem elegible restante
-    pickFrom(regularVideos, targetCount - chosen.length);
+    const totalAvailable = videoPool.length + interleavedSpecials.length;
+    if (totalAvailable === 0) return [];
+
+    const targetCount = Math.min(count, totalAvailable);
+    const actualSpecialLimit = Math.min(maxSpecialSlots, interleavedSpecials.length);
+    const videoTarget = Math.min(videoPool.length, targetCount - actualSpecialLimit);
+
+    const chosen = [];
+    const chosenIds = new Set();
+
+    const pickFrom = (pool, limit, maxTotal = targetCount) => {
+      let picked = 0;
+      for (const item of pool) {
+        if (picked >= limit || chosen.length >= maxTotal) break;
+        if (chosenIds.has(item.id)) continue;
+        chosen.push(item);
+        chosenIds.add(item.id);
+        picked++;
+      }
+      return picked;
+    };
+
+    // --- FASE A: Rellenar primero las rondas de VÍDEO (75%–100%) ---
+    if (videoTarget > 0) {
+      // Mantener prioridad a embedLikelyOk=true primero dentro de cada subcategoría
+      const sortVideoPref = (list) => [
+        ...shuffleInPlace(list.filter((i) => i.embedLikelyOk !== false)),
+        ...shuffleInPlace(list.filter((i) => i.embedLikelyOk === false)),
+      ];
+      const sharedVideos = sortVideoPref(videoPool.filter((i) => i.owners.length > 1));
+      const superFavVideos = sortVideoPref(videoPool.filter((i) => i.isSuperFavorite));
+      const allVideosOrdered = sortVideoPref(videoPool);
+
+      const sharedQuota = sharedVideos.length > 0 ? Math.max(1, Math.round(videoTarget * 0.25)) : 0;
+      pickFrom(sharedVideos, sharedQuota, videoTarget);
+
+      if (cfg.includeSuperFavorites && superFavVideos.length > 0) {
+        const superQuota = Math.max(1, Math.round(videoTarget * 0.2));
+        pickFrom(superFavVideos, superQuota, videoTarget);
+      }
+
+      // Completar el resto de slots de vídeo
+      pickFrom(allVideosOrdered, videoTarget - chosen.length, videoTarget);
+    }
+
+    // --- FASE B: Añadir especiales (tope estricto 20%–25%) ---
+    if (actualSpecialLimit > 0 && chosen.length < targetCount) {
+      pickFrom(interleavedSpecials, actualSpecialLimit, targetCount);
+    }
+
+    // --- FASE C: Si aún faltan rondas, priorizar más vídeos antes que carpetas ---
     if (chosen.length < targetCount) {
-      pickFrom(shuffleInPlace([...eligible]), targetCount - chosen.length);
+      pickFrom(videoPool, targetCount - chosen.length, targetCount);
+    }
+    if (chosen.length < targetCount) {
+      pickFrom(interleavedSpecials, targetCount - chosen.length, targetCount);
     }
 
-    // Mezclar orden final para que las rondas especiales y x2 sorprendan
+    // Mezclar orden final para que especiales y x2 sorprendan
     return shuffleInPlace(chosen);
   }
 
   /**
    * Busca un sustituto válido inmediato para un ítem roto sin repetir nada de
    * playedIds, brokenIds ni rondas ya planificadas en la tanda actual.
-   * Prioridad:
-   *  1) backupPool del mismo tipo
-   *  2) dataset del mismo tipo
-   *  3) backupPool de cualquier tipo activo
-   *  4) dataset de cualquier tipo activo
+   * Si se sustituye un vídeo, busca primero en backupPool/dataset de vídeos (y relaja
+   * fecha/madrugada si es necesario) antes de cambiar de tipo.
    */
   findReplacementItem(brokenRound) {
+    const cfg = this.stateData.config;
     const queuedIds = new Set((this.stateData.batch || []).map((r) => r && r.id).filter(Boolean));
     const preferredType = brokenRound?.type || null;
 
-    const searchSteps = [];
-    if (preferredType) {
-      searchSteps.push({ source: "backup", onlyType: preferredType });
-      searchSteps.push({ source: "dataset", onlyType: preferredType });
-    }
-    searchSteps.push({ source: "backup", onlyType: null });
-    searchSteps.push({ source: "dataset", onlyType: null });
-
-    for (const step of searchSteps) {
-      const candidates = this.getEligibleItems(null, {
-        source: step.source,
-        onlyType: step.onlyType,
-        extraExcludeIds: queuedIds,
-      });
-      if (candidates.length === 0) continue;
-
-      // Si el ítem roto era Superfavorito, intentar mantener el factor x2 si hay alguno disponible
+    const pickBest = (candidates) => {
+      if (!candidates || candidates.length === 0) return null;
+      const confirmed = candidates.filter((c) => c.embedLikelyOk !== false);
+      const pool = confirmed.length > 0 ? confirmed : candidates;
       if (brokenRound?.isSuperFavorite) {
-        const superCandidates = candidates.filter((c) => c.isSuperFavorite);
+        const superCandidates = pool.filter((c) => c.isSuperFavorite);
         if (superCandidates.length > 0) {
           return superCandidates[cryptoRandomInt(superCandidates.length)];
         }
       }
-      return candidates[cryptoRandomInt(candidates.length)];
+      return pool[cryptoRandomInt(pool.length)];
+    };
+
+    const searchSteps = [];
+    if (preferredType) {
+      searchSteps.push({ cfg, source: "backup", onlyType: preferredType });
+      searchSteps.push({ cfg, source: "dataset", onlyType: preferredType });
+      if (preferredType === "video") {
+        if (cfg.madrugadaOnly) {
+          searchSteps.push({ cfg: { ...cfg, madrugadaOnly: false }, source: "all", onlyType: "video" });
+        }
+        if (cfg.yearFilter && cfg.yearFilter !== "all") {
+          searchSteps.push({ cfg: { ...cfg, yearFilter: "all" }, source: "all", onlyType: "video" });
+        }
+        if (cfg.madrugadaOnly && cfg.yearFilter && cfg.yearFilter !== "all") {
+          searchSteps.push({ cfg: { ...cfg, madrugadaOnly: false, yearFilter: "all" }, source: "all", onlyType: "video" });
+        }
+      }
+    }
+    // Antes de caer en carpetas si era un sonido roto, preferir un vídeo válido
+    if (preferredType !== "video") {
+      searchSteps.push({ cfg, source: "backup", onlyType: "video" });
+      searchSteps.push({ cfg, source: "dataset", onlyType: "video" });
+    }
+    searchSteps.push({ cfg, source: "backup", onlyType: null });
+    searchSteps.push({ cfg, source: "dataset", onlyType: null });
+
+    for (const step of searchSteps) {
+      const candidates = this.getEligibleItems(step.cfg, {
+        source: step.source,
+        onlyType: step.onlyType,
+        extraExcludeIds: queuedIds,
+      });
+      const picked = pickBest(candidates);
+      if (picked) return picked;
     }
 
     return null;
@@ -790,7 +967,8 @@ export class GameRoom extends DurableObject {
         ? this.stateData.batch[this.stateData.currentRoundIndex]
         : null;
 
-    const eligibleCount = this.getEligibleItems().length;
+    const poolBreakdown = this.getPoolBreakdown();
+    const eligibleCount = poolBreakdown.total;
     const connectedPlayers = this.getPlayersList();
     const leaderboard = this.getLeaderboard();
 
@@ -804,7 +982,9 @@ export class GameRoom extends DurableObject {
       availableYears: this.stateData.availableYears,
       datasetLoaded: this.stateData.dataset.length > 0,
       availablePoolCount: eligibleCount,
+      poolBreakdown,
       playedCount: this.stateData.playedIds.length,
+      brokenCount: (this.stateData.brokenIds || []).length,
       totalRoundsPlayed: this.stateData.totalRoundsPlayed,
       connectedPlayers,
       leaderboard,
@@ -1040,7 +1220,8 @@ export class GameRoom extends DurableObject {
     this.saveCoreState();
 
     const leaderboard = this.getLeaderboard();
-    const remainingPoolCount = this.getEligibleItems().length;
+    const poolBreakdown = this.getPoolBreakdown();
+    const remainingPoolCount = Math.max(poolBreakdown.total, poolBreakdown.videosRelaxed);
     const awards = this.computePodiumAwards();
 
     this.broadcastToAll({
@@ -1049,6 +1230,7 @@ export class GameRoom extends DurableObject {
       leaderboard,
       playedCount: this.stateData.playedIds.length,
       remainingPoolCount,
+      poolBreakdown,
       totalRoundsPlayed: this.stateData.totalRoundsPlayed,
       awards,
     });
@@ -1156,10 +1338,12 @@ export class GameRoom extends DurableObject {
       case "SET_DATASET": {
         this.applyDatasetPayload(data);
         this.saveAll();
+        const poolBreakdown = this.getPoolBreakdown();
         this.broadcastToHosts({
           type: "CONFIG_UPDATED",
           config: this.stateData.config,
-          availablePoolCount: this.getEligibleItems().length,
+          availablePoolCount: poolBreakdown.total,
+          poolBreakdown,
           playedCount: this.stateData.playedIds.length,
           datasetLoaded: this.stateData.dataset.length > 0,
         });
@@ -1169,10 +1353,12 @@ export class GameRoom extends DurableObject {
       case "UPDATE_CONFIG": {
         this.applyConfigUpdate(data.config);
         this.saveCoreState();
+        const poolBreakdown = this.getPoolBreakdown();
         this.broadcastToHosts({
           type: "CONFIG_UPDATED",
           config: this.stateData.config,
-          availablePoolCount: this.getEligibleItems().length,
+          availablePoolCount: poolBreakdown.total,
+          poolBreakdown,
           playedCount: this.stateData.playedIds.length,
           datasetLoaded: this.stateData.dataset.length > 0,
         });
@@ -1478,18 +1664,20 @@ export class GameRoom extends DurableObject {
       }
       this.applyDatasetPayload(body);
       this.saveAll();
-      const eligibleCount = this.getEligibleItems().length;
+      const poolBreakdown = this.getPoolBreakdown();
       this.broadcastToHosts({
         type: "CONFIG_UPDATED",
         config: this.stateData.config,
-        availablePoolCount: eligibleCount,
+        availablePoolCount: poolBreakdown.total,
+        poolBreakdown,
         playedCount: this.stateData.playedIds.length,
         datasetLoaded: this.stateData.dataset.length > 0,
       });
       return jsonResponse({
         ok: true,
         itemsLoaded: this.stateData.dataset.length,
-        availablePoolCount: eligibleCount,
+        availablePoolCount: poolBreakdown.total,
+        poolBreakdown,
       });
     }
 

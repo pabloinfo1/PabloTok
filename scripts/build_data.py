@@ -37,7 +37,7 @@ DEFAULT_INPUT_DIR = ROOT_DIR / "raw_jsons"
 DEFAULT_OUTPUT_FILE = ROOT_DIR / "docs" / "data" / "game_data.json"
 DEFAULT_CACHE_FILE = ROOT_DIR / "scripts" / ".oembed_cache.json"
 DEFAULT_MIN_YEAR = 2024
-VALIDATION_CACHE_VERSION = 2
+VALIDATION_CACHE_VERSION = 3
 
 UNAVAILABLE_TEXT_MARKERS = (
     "video currently unavailable",
@@ -493,8 +493,11 @@ def _fetch_oembed_json(target_url: str, timeout: float = 8.0) -> tuple[int, dict
     return 0, None, "unknown_error"
 
 
-def _resolve_canonical_video_url(video_id: str, timeout: float = 6.0) -> str | None:
-    """Sigue la redirección de tiktokv.com/share/video/<ID>/ para verificar disponibilidad real."""
+def _resolve_canonical_video_url(video_id: str, timeout: float = 6.0) -> tuple[str | None, str]:
+    """
+    Sigue la redirección de tiktokv.com/share/video/<ID>/ para verificar disponibilidad real.
+    Devuelve (canonical_url | None, status_kind: 'ok' | 'deleted' | 'uncertain').
+    """
     share_url = f"https://www.tiktokv.com/share/video/{video_id}/"
     req = urllib.request.Request(
         share_url,
@@ -511,81 +514,144 @@ def _resolve_canonical_video_url(video_id: str, timeout: float = 6.0) -> str | N
         try:
             with urllib.request.urlopen(req, timeout=min(timeout, 6.0)) as resp:
                 status = getattr(resp, "status", 200)
+                if status in (404, 410):
+                    return None, "deleted"
                 if status >= 400:
-                    return None
+                    return None, "uncertain"
                 final_url = resp.geturl() or ""
                 parsed = urllib.parse.urlparse(final_url)
                 path_lower = parsed.path.lower()
-                if any(bad in path_lower for bad in ("/404", "/not-found", "/unavailable", "/foryou", "/login")):
-                    return None
+                if any(bad in path_lower for bad in ("/404", "/not-found", "/unavailable")):
+                    return None, "deleted"
                 if re.search(r"/@[^/]+/(?:video|photo)/\d+", final_url, re.IGNORECASE):
-                    return final_url.split("?")[0]
-                return None
+                    return final_url.split("?")[0], "ok"
+                return None, "uncertain"
         except urllib.error.HTTPError as err:
             if err.code == 405 and method == "HEAD":
                 continue
-            return None
+            if err.code in (404, 410):
+                return None, "deleted"
+            return None, "uncertain"
         except Exception:  # noqa: BLE001
-            return None
-    return None
+            return None, "uncertain"
+    return None, "uncertain"
 
 
 def validate_video_oembed(video_id: str, timeout: float = 8.0) -> dict[str, Any]:
     """
-    Validación estricta vía TikTok oEmbed:
-    - Consulta https://www.tiktok.com/oembed?url=https://www.tiktok.com/@tiktok/video/<ID>
-    - Descarta si hay error HTTP (404/400/etc.) o si el JSON no contiene `html` ni `title`.
-    - Si TikTok devuelve un stub con `html` pero sin `title`/`author_name` por usar el handle
-      genérico `@tiktok`, resuelve la URL canónica y valida de nuevo estrictamente.
+    Validación no destructiva vía TikTok oEmbed:
+    - Solo marca `state: "deleted"` ante pruebas claras de eliminación definitiva (HTTP 404/410
+      o mensaje explícito de vídeo no disponible).
+    - Ante bloqueos anti-bot (403, 429, timeouts) o respuestas incompletas de oEmbed (sin title),
+      marca `state: "uncertain"` y `embedLikelyOk: False` en lugar de borrar el vídeo,
+      ya que suele reproducirse correctamente en el navegador (<iframe> o tiktokv.com/share/video/).
     """
     primary_url = f"https://www.tiktok.com/@tiktok/video/{video_id}"
     status, payload, err = _fetch_oembed_json(primary_url, timeout=timeout)
+
+    if status in (404, 410):
+        return {
+            "state": "deleted",
+            "valid": False,
+            "embedLikelyOk": False,
+            "v": VALIDATION_CACHE_VERSION,
+            "status": status,
+            "reason": err or f"http_{status}",
+        }
+
     if status != 200 or not payload:
-        return {"valid": False, "v": VALIDATION_CACHE_VERSION, "status": status, "reason": err or "invalid_oembed"}
+        # 403 / 429 / 400 genérico / error de red -> probable bloqueo de bots, NO eliminar
+        return {
+            "state": "uncertain",
+            "valid": True,
+            "embedLikelyOk": False,
+            "v": VALIDATION_CACHE_VERSION,
+            "status": status,
+            "reason": err or f"http_{status}",
+        }
 
     html_val = (payload.get("html") or "").strip() if isinstance(payload.get("html"), str) else ""
     title_val = (payload.get("title") or "").strip() if isinstance(payload.get("title"), str) else ""
     author_val = (payload.get("author_name") or "").strip() if isinstance(payload.get("author_name"), str) else ""
-    html_lower = html_val.lower()
+    payload_text = json.dumps(payload, ensure_ascii=False).lower()
 
-    if any(marker in html_lower for marker in UNAVAILABLE_TEXT_MARKERS):
-        return {"valid": False, "v": VALIDATION_CACHE_VERSION, "reason": "unavailable_marker"}
+    if any(marker in payload_text for marker in UNAVAILABLE_TEXT_MARKERS):
+        return {
+            "state": "deleted",
+            "valid": False,
+            "embedLikelyOk": False,
+            "v": VALIDATION_CACHE_VERSION,
+            "reason": "unavailable_marker",
+        }
 
     if not html_val or (not title_val and not author_val):
-        # Si faltan ambos html y title -> descartar inmediatamente
-        if not html_val and not title_val:
-            return {"valid": False, "v": VALIDATION_CACHE_VERSION, "reason": "missing_html_and_title"}
-        if not html_val:
-            return {"valid": False, "v": VALIDATION_CACHE_VERSION, "reason": "missing_html"}
-
-        # TikTok a veces omite title/author con @tiktok; resolvemos la URL real del vídeo
-        canonical_url = _resolve_canonical_video_url(video_id, timeout=timeout)
+        # Intentar resolver URL canónica; si falla por bloqueo, conservar como dudoso (`embedLikelyOk: False`)
+        canonical_url, canon_state = _resolve_canonical_video_url(video_id, timeout=timeout)
+        if canon_state == "deleted":
+            return {
+                "state": "deleted",
+                "valid": False,
+                "embedLikelyOk": False,
+                "v": VALIDATION_CACHE_VERSION,
+                "reason": "canonical_deleted",
+            }
         if not canonical_url:
-            return {"valid": False, "v": VALIDATION_CACHE_VERSION, "reason": "missing_title_and_unresolvable"}
+            return {
+                "state": "uncertain",
+                "valid": True,
+                "embedLikelyOk": False,
+                "v": VALIDATION_CACHE_VERSION,
+                "reason": "incomplete_oembed_stub",
+            }
 
         c_status, c_payload, c_err = _fetch_oembed_json(canonical_url, timeout=timeout)
-        if c_status != 200 or not c_payload:
+        if c_status in (404, 410):
             return {
+                "state": "deleted",
                 "valid": False,
+                "embedLikelyOk": False,
                 "v": VALIDATION_CACHE_VERSION,
                 "status": c_status,
-                "reason": c_err or "canonical_oembed_failed",
+                "reason": c_err or f"canonical_http_{c_status}",
             }
+        if c_status != 200 or not c_payload:
+            return {
+                "state": "uncertain",
+                "valid": True,
+                "embedLikelyOk": False,
+                "v": VALIDATION_CACHE_VERSION,
+                "status": c_status,
+                "reason": c_err or "canonical_uncertain",
+            }
+
+        c_text = json.dumps(c_payload, ensure_ascii=False).lower()
+        if any(marker in c_text for marker in UNAVAILABLE_TEXT_MARKERS):
+            return {
+                "state": "deleted",
+                "valid": False,
+                "embedLikelyOk": False,
+                "v": VALIDATION_CACHE_VERSION,
+                "reason": "unavailable_marker",
+            }
+
         html_val = (c_payload.get("html") or "").strip() if isinstance(c_payload.get("html"), str) else ""
         title_val = (c_payload.get("title") or "").strip() if isinstance(c_payload.get("title"), str) else ""
         author_val = (
             (c_payload.get("author_name") or "").strip() if isinstance(c_payload.get("author_name"), str) else ""
         )
-        thumb_val = (
-            (c_payload.get("thumbnail_url") or "").strip() if isinstance(c_payload.get("thumbnail_url"), str) else ""
-        )
-        if not html_val or (not title_val and not (author_val and thumb_val)):
-            return {"valid": False, "v": VALIDATION_CACHE_VERSION, "reason": "canonical_missing_html_or_title"}
-        if any(marker in html_val.lower() for marker in UNAVAILABLE_TEXT_MARKERS):
-            return {"valid": False, "v": VALIDATION_CACHE_VERSION, "reason": "unavailable_marker"}
+        if not html_val or (not title_val and not author_val):
+            return {
+                "state": "uncertain",
+                "valid": True,
+                "embedLikelyOk": False,
+                "v": VALIDATION_CACHE_VERSION,
+                "reason": "canonical_incomplete_oembed",
+            }
 
     return {
+        "state": "ok",
         "valid": True,
+        "embedLikelyOk": True,
         "v": VALIDATION_CACHE_VERSION,
         "title": title_val[:140],
         "authorName": author_val[:80],
@@ -594,13 +660,13 @@ def validate_video_oembed(video_id: str, timeout: float = 8.0) -> dict[str, Any]
 
 def validate_sound_url(sound_url: str, timeout: float = 6.0) -> dict[str, Any]:
     """
-    Comprueba si la URL de un sonido guardado sigue disponible:
-    - Sigue redirecciones con timeout corto (HEAD/GET ligero).
-    - Descarta si devuelve 404/error HTTP, redirige a portada/página no disponible
-      o contiene marcadores de sonido eliminado.
+    Comprueba si la URL de un sonido guardado sigue disponible sin borrar masivamente por anti-bot:
+    - Solo marca `state: "deleted"` en 404/410 claros, redirecciones explícitas a /404|/unavailable
+      o cuerpo con mensajes de sonido no disponible.
+    - Ante 403/429/login-wall/timeout, marca `state: "uncertain"` y `embedLikelyOk: False`.
     """
     if not sound_url or not isinstance(sound_url, str):
-        return {"valid": False, "v": VALIDATION_CACHE_VERSION, "reason": "empty_url"}
+        return {"state": "deleted", "valid": False, "embedLikelyOk": False, "v": VALIDATION_CACHE_VERSION, "reason": "empty_url"}
 
     headers = {
         "User-Agent": (
@@ -617,25 +683,64 @@ def validate_sound_url(sound_url: str, timeout: float = 6.0) -> dict[str, Any]:
             req = urllib.request.Request(sound_url.strip(), headers=headers, method="GET")
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 status = getattr(resp, "status", 200)
+                if status in (404, 410):
+                    return {
+                        "state": "deleted",
+                        "valid": False,
+                        "embedLikelyOk": False,
+                        "v": VALIDATION_CACHE_VERSION,
+                        "status": status,
+                        "reason": f"http_{status}",
+                    }
                 if status not in (200, 206):
-                    return {"valid": False, "v": VALIDATION_CACHE_VERSION, "status": status, "reason": f"http_{status}"}
+                    return {
+                        "state": "uncertain",
+                        "valid": True,
+                        "embedLikelyOk": False,
+                        "v": VALIDATION_CACHE_VERSION,
+                        "status": status,
+                        "reason": f"http_{status}",
+                    }
 
                 final_url = (resp.geturl() or sound_url).strip()
                 parsed = urllib.parse.urlparse(final_url)
                 path_lower = parsed.path.rstrip("/").lower()
 
-                # Si redirige a raíz, foryou, login, 404 o pierde el segmento de música/sonido -> roto
-                if path_lower in ("", "/", "/en", "/es", "/foryou", "/explore", "/login", "/404"):
-                    return {"valid": False, "v": VALIDATION_CACHE_VERSION, "reason": "redirected_to_home"}
-                if any(bad in path_lower for bad in ("/404", "/not-found", "/unavailable", "/error")):
-                    return {"valid": False, "v": VALIDATION_CACHE_VERSION, "reason": "redirected_unavailable"}
+                if any(bad in path_lower for bad in ("/404", "/not-found", "/unavailable")):
+                    return {
+                        "state": "deleted",
+                        "valid": False,
+                        "embedLikelyOk": False,
+                        "v": VALIDATION_CACHE_VERSION,
+                        "reason": "redirected_unavailable",
+                    }
+                if path_lower in ("", "/", "/en", "/es", "/foryou", "/explore", "/login"):
+                    return {
+                        "state": "uncertain",
+                        "valid": True,
+                        "embedLikelyOk": False,
+                        "v": VALIDATION_CACHE_VERSION,
+                        "reason": "redirected_gate",
+                    }
                 if "tiktok" in parsed.netloc.lower() and "/music" not in path_lower and "/sound" not in path_lower:
-                    return {"valid": False, "v": VALIDATION_CACHE_VERSION, "reason": "not_a_sound_page"}
+                    return {
+                        "state": "uncertain",
+                        "valid": True,
+                        "embedLikelyOk": False,
+                        "v": VALIDATION_CACHE_VERSION,
+                        "reason": "not_a_sound_page",
+                    }
 
                 snippet = resp.read(24576).decode("utf-8", errors="ignore")
                 snippet_lower = snippet.lower()
                 if any(marker in snippet_lower for marker in UNAVAILABLE_TEXT_MARKERS):
-                    return {"valid": False, "v": VALIDATION_CACHE_VERSION, "reason": "sound_unavailable_body"}
+                    return {
+                        "state": "deleted",
+                        "valid": False,
+                        "embedLikelyOk": False,
+                        "v": VALIDATION_CACHE_VERSION,
+                        "reason": "sound_unavailable_body",
+                    }
 
                 extracted_title = ""
                 title_match = TITLE_TAG_RE.search(snippet)
@@ -646,26 +751,56 @@ def validate_sound_url(sound_url: str, timeout: float = 6.0) -> dict[str, Any]:
                         extracted_title = cleaned_title[:120]
 
                 return {
+                    "state": "ok",
                     "valid": True,
+                    "embedLikelyOk": True,
                     "v": VALIDATION_CACHE_VERSION,
                     "title": extracted_title,
                 }
         except urllib.error.HTTPError as err:
             if err.code == 416:
-                # Range no soportado; reintentar sin cabecera Range
                 headers.pop("Range", None)
                 continue
+            if err.code in (404, 410):
+                return {
+                    "state": "deleted",
+                    "valid": False,
+                    "embedLikelyOk": False,
+                    "v": VALIDATION_CACHE_VERSION,
+                    "status": err.code,
+                    "reason": f"http_{err.code}",
+                }
             if err.code in (429, 500, 502, 503, 504) and attempt == 0:
                 time.sleep(1.0)
                 continue
-            return {"valid": False, "v": VALIDATION_CACHE_VERSION, "status": err.code, "reason": f"http_{err.code}"}
+            # 403 / 429 / 5xx -> bloqueo anti-bot o error temporal, marcar dudoso sin borrar
+            return {
+                "state": "uncertain",
+                "valid": True,
+                "embedLikelyOk": False,
+                "v": VALIDATION_CACHE_VERSION,
+                "status": err.code,
+                "reason": f"http_{err.code}",
+            }
         except Exception as exc:  # noqa: BLE001
             if attempt == 0:
                 time.sleep(0.4)
                 continue
-            return {"valid": False, "v": VALIDATION_CACHE_VERSION, "reason": str(exc)}
+            return {
+                "state": "uncertain",
+                "valid": True,
+                "embedLikelyOk": False,
+                "v": VALIDATION_CACHE_VERSION,
+                "reason": str(exc),
+            }
 
-    return {"valid": False, "v": VALIDATION_CACHE_VERSION, "reason": "sound_check_failed"}
+    return {
+        "state": "uncertain",
+        "valid": True,
+        "embedLikelyOk": False,
+        "v": VALIDATION_CACHE_VERSION,
+        "reason": "sound_check_failed",
+    }
 
 
 def load_oembed_cache(cache_path: Path) -> dict[str, dict[str, Any]]:
@@ -684,10 +819,49 @@ def save_oembed_cache(cache_path: Path, cache: dict[str, dict[str, Any]]) -> Non
     cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _is_cache_entry_fresh(entry: Any, refresh_cache: bool) -> bool:
-    if refresh_cache or not isinstance(entry, dict):
-        return False
-    return entry.get("v") == VALIDATION_CACHE_VERSION
+def _normalize_cached_result(entry: Any) -> dict[str, Any] | None:
+    """
+    Reinterpreta entradas de caché v2/v3 sin descartar vídeos por 403/stubs anti-bot.
+    Devuelve None si la entrada requiere una nueva comprobación de red.
+    """
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("v") == VALIDATION_CACHE_VERSION and entry.get("state") in ("ok", "uncertain", "deleted"):
+        return entry
+
+    # Migración segura desde caché v2 para evitar repetir miles de peticiones bloqueadas por 403/stub
+    if entry.get("v") == 2:
+        reason = str(entry.get("reason") or "")
+        status = entry.get("status")
+        if entry.get("valid"):
+            return {
+                "state": "ok",
+                "valid": True,
+                "embedLikelyOk": True,
+                "v": VALIDATION_CACHE_VERSION,
+                "title": entry.get("title", ""),
+                "authorName": entry.get("authorName", ""),
+            }
+        if status in (404, 410) or reason in ("unavailable_marker", "sound_unavailable_body", "redirected_unavailable"):
+            return {
+                "state": "deleted",
+                "valid": False,
+                "embedLikelyOk": False,
+                "v": VALIDATION_CACHE_VERSION,
+                "status": status,
+                "reason": reason,
+            }
+        # http_403, missing_title_and_unresolvable, timeouts, etc. -> dudoso (NO eliminado)
+        return {
+            "state": "uncertain",
+            "valid": True,
+            "embedLikelyOk": False,
+            "v": VALIDATION_CACHE_VERSION,
+            "status": status,
+            "reason": reason or "migrated_uncertain",
+        }
+
+    return None
 
 
 def apply_oembed_validation(
@@ -696,46 +870,97 @@ def apply_oembed_validation(
     cache_path: Path,
     timeout: float = 8.0,
     refresh_cache: bool = False,
-) -> tuple[list[dict[str, Any]], int]:
-    """Filtra los vídeos eliminados/privados usando la validación estricta de TikTok oEmbed."""
+) -> tuple[list[dict[str, Any]], int, int]:
+    """
+    Evalúa los vídeos con TikTok oEmbed sin borrarlos en bloque ante bloqueos anti-bot:
+    - `state == "ok"`        -> `embedLikelyOk = True`
+    - `state == "uncertain"` -> se conserva con `embedLikelyOk = False`
+    - `state == "deleted"`   -> se descarta (salvo circuito de seguridad si quedasen poquísimos vídeos)
+    Devuelve (kept_videos, removed_deleted_count, uncertain_count).
+    """
     cache = load_oembed_cache(cache_path)
-    to_check = [
-        item["videoId"]
-        for item in video_items
-        if not _is_cache_entry_fresh(cache.get(item["videoId"]), refresh_cache)
-    ]
+    resolved: dict[str, dict[str, Any]] = {}
+    to_check: list[str] = []
+    cache_dirty = False
+
+    for item in video_items:
+        vid = item["videoId"]
+        norm = None if refresh_cache else _normalize_cached_result(cache.get(vid))
+        if norm is not None:
+            resolved[vid] = norm
+            if cache.get(vid) != norm:
+                cache[vid] = norm
+                cache_dirty = True
+        else:
+            to_check.append(vid)
 
     if to_check:
         cached_count = len(video_items) - len(to_check)
-        print(f"[oEmbed] Validando {len(to_check)} vídeos (en caché estricta v{VALIDATION_CACHE_VERSION}: {cached_count})...")
+        print(f"[oEmbed] Validando {len(to_check)} vídeos nuevos (en caché v{VALIDATION_CACHE_VERSION}: {cached_count})...")
         done = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
             future_map = {executor.submit(validate_video_oembed, vid, timeout): vid for vid in to_check}
             for future in concurrent.futures.as_completed(future_map):
                 vid = future_map[future]
-                cache[vid] = future.result()
+                res = future.result()
+                cache[vid] = res
+                resolved[vid] = res
                 done += 1
                 if done % 25 == 0 or done == len(to_check):
                     print(f"[oEmbed] Progreso vídeos: {done}/{len(to_check)}")
-        save_oembed_cache(cache_path, cache)
+        cache_dirty = True
     else:
-        print(f"[oEmbed] Todos los {len(video_items)} vídeos ya estaban validados en caché v{VALIDATION_CACHE_VERSION}.")
+        print(f"[oEmbed] Todos los {len(video_items)} vídeos ya estaban evaluados en caché v{VALIDATION_CACHE_VERSION}.")
+
+    if cache_dirty:
+        save_oembed_cache(cache_path, cache)
 
     kept: list[dict[str, Any]] = []
-    removed = 0
+    deleted_candidates: list[dict[str, Any]] = []
+    uncertain_count = 0
+    ok_count = 0
+
     for item in video_items:
-        result = cache.get(item["videoId"], {})
-        if result.get("valid"):
+        result = resolved.get(item["videoId"], {"state": "uncertain", "embedLikelyOk": False})
+        state = result.get("state", "uncertain")
+        if state == "deleted":
+            deleted_candidates.append(item)
+            continue
+
+        if state == "ok":
+            item["embedLikelyOk"] = True
+            ok_count += 1
             if result.get("title"):
                 item["title"] = result["title"]
             if result.get("authorName"):
                 item["authorName"] = result["authorName"]
-            kept.append(item)
         else:
-            removed += 1
+            item["embedLikelyOk"] = False
+            uncertain_count += 1
+        kept.append(item)
 
-    print(f"[oEmbed] Vídeos válidos: {len(kept)} | Descartados: {removed}")
-    return kept, removed
+    removed = len(deleted_candidates)
+
+    # Red de seguridad: si el descarte masivo dejase casi sin vídeos (posible bloqueo global), rescatar como dudosos
+    min_floor = min(len(video_items), 15)
+    if len(kept) < min_floor and deleted_candidates:
+        rescue_n = min_floor - len(kept)
+        print(
+            f"[oEmbed] Aviso: demasiados vídeos descartados ({removed}/{len(video_items)}). "
+            f"Rescatando {rescue_n} más recientes como dudosos (embedLikelyOk=false)."
+        )
+        for item in deleted_candidates[:rescue_n]:
+            item["embedLikelyOk"] = False
+            kept.append(item)
+            uncertain_count += 1
+        removed = max(0, removed - rescue_n)
+
+    print(
+        f"[oEmbed] Vídeos conservados: {len(kept)} "
+        f"(confirmados OK: {ok_count}, dudosos/anti-bot conservados: {uncertain_count}) | "
+        f"Eliminados definitivos: {removed}"
+    )
+    return kept, removed, uncertain_count
 
 
 def apply_sound_validation(
@@ -744,14 +969,23 @@ def apply_sound_validation(
     cache_path: Path,
     timeout: float = 6.0,
     refresh_cache: bool = False,
-) -> tuple[list[dict[str, Any]], int]:
-    """Comprueba las URLs de FavoriteSoundList y descarta sonidos eliminados o no disponibles."""
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Evalúa URLs de sonidos sin descartarlos masivamente si TikTok devuelve 403/anti-bot."""
     cache = load_oembed_cache(cache_path)
-    to_check = [
-        item
-        for item in sound_items
-        if not _is_cache_entry_fresh(cache.get(f"sound:{item['soundId']}"), refresh_cache)
-    ]
+    resolved: dict[str, dict[str, Any]] = {}
+    to_check: list[dict[str, Any]] = []
+    cache_dirty = False
+
+    for item in sound_items:
+        cache_key = f"sound:{item['soundId']}"
+        norm = None if refresh_cache else _normalize_cached_result(cache.get(cache_key))
+        if norm is not None:
+            resolved[item["soundId"]] = norm
+            if cache.get(cache_key) != norm:
+                cache[cache_key] = norm
+                cache_dirty = True
+        else:
+            to_check.append(item)
 
     if to_check:
         cached_count = len(sound_items) - len(to_check)
@@ -763,27 +997,46 @@ def apply_sound_validation(
             }
             for future in concurrent.futures.as_completed(future_map):
                 sid = future_map[future]
-                cache[f"sound:{sid}"] = future.result()
+                res = future.result()
+                cache[f"sound:{sid}"] = res
+                resolved[sid] = res
                 done += 1
                 if done % 25 == 0 or done == len(to_check):
                     print(f"[Sonidos] Progreso sonidos: {done}/{len(to_check)}")
-        save_oembed_cache(cache_path, cache)
+        cache_dirty = True
     else:
-        print(f"[Sonidos] Todos los {len(sound_items)} sonidos ya estaban validados en caché v{VALIDATION_CACHE_VERSION}.")
+        print(f"[Sonidos] Todos los {len(sound_items)} sonidos ya estaban evaluados en caché v{VALIDATION_CACHE_VERSION}.")
+
+    if cache_dirty:
+        save_oembed_cache(cache_path, cache)
 
     kept: list[dict[str, Any]] = []
     removed = 0
+    uncertain_count = 0
+    ok_count = 0
+
     for item in sound_items:
-        result = cache.get(f"sound:{item['soundId']}", {})
-        if result.get("valid"):
+        result = resolved.get(item["soundId"], {"state": "uncertain", "embedLikelyOk": False})
+        state = result.get("state", "uncertain")
+        if state == "deleted":
+            removed += 1
+            continue
+        if state == "ok":
+            item["embedLikelyOk"] = True
+            ok_count += 1
             if result.get("title") and item.get("title", "").startswith("Sonido de TikTok #"):
                 item["title"] = result["title"]
-            kept.append(item)
         else:
-            removed += 1
+            item["embedLikelyOk"] = False
+            uncertain_count += 1
+        kept.append(item)
 
-    print(f"[Sonidos] Sonidos válidos: {len(kept)} | Descartados: {removed}")
-    return kept, removed
+    print(
+        f"[Sonidos] Sonidos conservados: {len(kept)} "
+        f"(confirmados OK: {ok_count}, dudosos conservados: {uncertain_count}) | "
+        f"Eliminados definitivos: {removed}"
+    )
+    return kept, removed, uncertain_count
 
 
 def cap_videos_per_owner(
@@ -827,12 +1080,16 @@ def cap_videos_per_owner(
 def partition_backup_pool(
     primary_items: list[dict[str, Any]],
     overflow_items: list[dict[str, Any]],
+    players_count: int = 1,
     reserve_ratio: float = 0.15,
-    max_backup_per_bucket: int = 25,
+    max_backup_per_bucket: int = 40,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
-    Construye un pool dedicado de reserva (`backupItems`) disjunto de `items`,
-    equilibrado por tipo y jugador, para sustituir al vuelo ítems caídos sin cortar la partida.
+    Construye un pool principal amplio en vídeos (`items`) y un pool de reserva (`backupItems`) disjunto:
+    - Prioriza vídeos con `embedLikelyOk=True` en `items`.
+    - Los vídeos dudosos (`embedLikelyOk=False`) pasan a `backupItems` SI ya hay suficientes vídeos
+      confirmados; si hay pocos confirmados (ej. bloqueo anti-bot), se promueven automáticamente a `items`
+      para garantizar siempre un pool amplio de vídeos antes que carpetas o sonidos.
     """
     primary_ids = {item["id"] for item in primary_items}
     backup_items: list[dict[str, Any]] = []
@@ -843,18 +1100,72 @@ def partition_backup_pool(
             backup_items.append(item)
             backup_ids.add(item["id"])
 
-    # Contar cuánta reserva tenemos ya por (tipo, dueño)
+    videos_in = [i for i in primary_items if i["type"] == "video"]
+    sounds_in = [i for i in primary_items if i["type"] == "sound"]
+    others_in = [i for i in primary_items if i["type"] not in ("video", "sound")]
+
+    def split_media_pool(
+        media_list: list[dict[str, Any]],
+        min_confirmed_for_demote: int,
+    ) -> list[dict[str, Any]]:
+        if not media_list:
+            return []
+        confirmed = [i for i in media_list if i.get("embedLikelyOk", True)]
+        uncertain = [i for i in media_list if not i.get("embedLikelyOk", True)]
+
+        # Ordenar priorizando compartidos, superfavoritos y fecha más reciente
+        sort_key = lambda x: (1 if len(x.get("owners", [])) > 1 else 0, 1 if x.get("isSuperFavorite") else 0, x.get("date") or "")
+        confirmed.sort(key=sort_key, reverse=True)
+        uncertain.sort(key=sort_key, reverse=True)
+
+        kept_primary: list[dict[str, Any]] = list(confirmed)
+
+        if uncertain:
+            if len(confirmed) >= min_confirmed_for_demote:
+                # Ya hay un pool amplio de confirmados -> reservar dudosos en backupItems
+                for item in uncertain:
+                    if item["id"] not in backup_ids:
+                        backup_items.append(item)
+                        backup_ids.add(item["id"])
+            else:
+                # Pocos/0 confirmados (p. ej. anti-bot) -> mantener la mayoría (~85%) en `items`
+                # y reservar un ~15% en `backupItems` para reemplazos al vuelo
+                reserve_n = 0
+                if len(uncertain) >= 6:
+                    reserve_n = min(max_backup_per_bucket * max(1, players_count), max(1, int(round(len(uncertain) * reserve_ratio))))
+                    # Garantizar que al menos el 80% permanezca en el pool principal
+                    reserve_n = min(reserve_n, max(0, len(uncertain) - max(4, int(len(uncertain) * 0.8))))
+                if reserve_n > 0:
+                    promote = uncertain[:-reserve_n]
+                    demote = uncertain[-reserve_n:]
+                else:
+                    promote = uncertain
+                    demote = []
+                kept_primary.extend(promote)
+                for item in demote:
+                    if item["id"] not in backup_ids:
+                        backup_items.append(item)
+                        backup_ids.add(item["id"])
+
+        return kept_primary
+
+    min_confirmed_videos = max(40, players_count * 20)
+    min_confirmed_sounds = max(12, players_count * 6)
+
+    kept_videos = split_media_pool(videos_in, min_confirmed_videos)
+    kept_sounds = split_media_pool(sounds_in, min_confirmed_sounds)
+    working_primary = kept_videos + kept_sounds + others_in
+
+    # Si algún tipo vídeo/sonido todavía no tiene reserva en backupItems (p. ej. sin --validate),
+    # apartar un ~15% de ítems individuales recientes respetando siempre >= 80% en `items`.
     backup_bucket_counts: dict[tuple[str, str], int] = {}
     for item in backup_items:
         for owner in item.get("owners", []):
             key = (item["type"], owner)
             backup_bucket_counts[key] = backup_bucket_counts.get(key, 0) + 1
 
-    # Para categorías de vídeo y sonido que tengan excedente en primary_items sin reserva suficiente,
-    # movemos un pequeño porcentaje (~15%) de ítems individuales recientes al pool de reserva
-    # sin dejar nunca ninguna categoría vacía.
     by_bucket: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for item in primary_items:
+    for item in working_primary:
         if item["type"] not in ("video", "sound"):
             continue
         if len(item.get("owners", [])) == 1 and not item.get("isSuperFavorite"):
@@ -870,10 +1181,8 @@ def partition_backup_pool(
         needed = max(0, desired - existing)
         if needed <= 0:
             continue
-        # Ordenar más recientes primero y elegir elementos intercalados para mantener variedad
         bucket_sorted = sorted(bucket, key=lambda x: x.get("date") or "", reverse=True)
-        # Dejar al menos el 75% en el pool principal
-        max_movable = max(0, len(bucket_sorted) - max(3, int(len(bucket_sorted) * 0.75)))
+        max_movable = max(0, len(bucket_sorted) - max(3, int(len(bucket_sorted) * 0.8)))
         take = min(needed, max_movable)
         for item in bucket_sorted[:take]:
             if item["id"] not in backup_ids:
@@ -881,8 +1190,11 @@ def partition_backup_pool(
                 backup_items.append(item)
                 backup_ids.add(item["id"])
 
-    final_primary = [item for item in primary_items if item["id"] not in moved_to_backup]
-    backup_items.sort(key=lambda x: (x["type"], x.get("date") or "", x["id"]), reverse=True)
+    final_primary = [item for item in working_primary if item["id"] not in moved_to_backup]
+    backup_items.sort(
+        key=lambda x: (1 if x["type"] == "video" else 0, 1 if x.get("embedLikelyOk", True) else 0, x.get("date") or "", x["id"]),
+        reverse=True,
+    )
     return final_primary, backup_items
 
 
@@ -1060,10 +1372,12 @@ def build_dataset_from_dir(
 
     removed_invalid_videos = 0
     removed_invalid_sounds = 0
+    uncertain_videos = 0
+    uncertain_sounds = 0
     if validate:
         if video_items or overflow_videos:
             combined_videos = video_items + overflow_videos
-            validated_videos, removed_invalid_videos = apply_oembed_validation(
+            validated_videos, removed_invalid_videos, uncertain_videos = apply_oembed_validation(
                 combined_videos,
                 workers=workers,
                 cache_path=cache_path,
@@ -1074,18 +1388,34 @@ def build_dataset_from_dir(
             overflow_videos = [v for v in validated_videos if v["id"] not in primary_vid_ids]
 
         if sound_items:
-            sound_items, removed_invalid_sounds = apply_sound_validation(
+            sound_items, removed_invalid_sounds, uncertain_sounds = apply_sound_validation(
                 sound_items,
                 workers=workers,
                 cache_path=cache_path,
                 refresh_cache=refresh_cache,
             )
+    else:
+        for item in video_items + overflow_videos + sound_items:
+            item["embedLikelyOk"] = True
 
     combined_primary = video_items + collection_items + sound_items + location_items
-    all_items, backup_items = partition_backup_pool(combined_primary, overflow_videos)
+    all_items, backup_items = partition_backup_pool(
+        combined_primary,
+        overflow_videos,
+        players_count=max(1, len(players)),
+    )
 
-    # Ordenar priorizando ítems más recientes dentro de cada categoría
-    all_items.sort(key=lambda x: (x["type"], x.get("date") or "", x["id"]), reverse=True)
+    # Ordenar colocando vídeos primero (y los más recientes / embedLikelyOk arriba)
+    type_priority = {"video": 0, "sound": 1, "collection": 2, "location": 3}
+    all_items.sort(
+        key=lambda x: (
+            -type_priority.get(x["type"], 9),
+            1 if x.get("embedLikelyOk", True) else 0,
+            x.get("date") or "",
+            x["id"],
+        ),
+        reverse=True,
+    )
 
     combined_for_meta = all_items + backup_items
     years_set: set[int] = set()
@@ -1097,6 +1427,9 @@ def build_dataset_from_dir(
                 years_set.add(int(od["year"]))
 
     final_videos = [i for i in all_items if i["type"] == "video"]
+    backup_videos = [i for i in backup_items if i["type"] == "video"]
+    backup_sounds = [i for i in backup_items if i["type"] == "sound"]
+
     dataset = {
         "version": 2,
         "generatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1111,6 +1444,10 @@ def build_dataset_from_dir(
             "totalItems": len(all_items),
             "backupItems": len(backup_items),
             "videos": len(final_videos),
+            "videosLikelyOk": sum(1 for v in final_videos if v.get("embedLikelyOk", True)),
+            "videosUncertain": sum(1 for v in final_videos if not v.get("embedLikelyOk", True)),
+            "backupVideos": len(backup_videos),
+            "backupSounds": len(backup_sounds),
             "sharedVideos": sum(1 for v in final_videos if len(v["owners"]) > 1),
             "superFavorites": sum(1 for v in final_videos if v["isSuperFavorite"]),
             "collections": sum(1 for i in all_items if i["type"] == "collection"),
@@ -1120,6 +1457,8 @@ def build_dataset_from_dir(
             "filteredOldItems": filtered_old_total,
             "removedInvalidVideos": removed_invalid_videos,
             "removedInvalidSounds": removed_invalid_sounds,
+            "uncertainVideosTotal": uncertain_videos,
+            "uncertainSoundsTotal": uncertain_sounds,
         },
         "items": all_items,
         "backupItems": backup_items,
@@ -1367,7 +1706,7 @@ def main() -> int:
     parser.add_argument(
         "--validate",
         action="store_true",
-        help="Validación estricta de vídeos (oEmbed con html+title) y sonidos (GET/HEAD con redirecciones).",
+        help="Valida vídeos (oEmbed) y sonidos sin borrar en bloque ante bloqueos anti-bot (marca embedLikelyOk).",
     )
     parser.add_argument(
         "--refresh-cache",
@@ -1441,17 +1780,22 @@ def main() -> int:
         print(f"Archivo generado : {args.output}")
         print(f"Jugadores ({len(dataset['players'])}): {', '.join(dataset['players'])}")
         print(f"Años disponibles : {', '.join(str(y) for y in dataset['years']) or 'N/A'}")
-        print(f"Total ítems      : {stats['totalItems']} (+ {stats['backupItems']} en reserva backupItems)")
-        print(f"  - Vídeos       : {stats['videos']} (compartidos: {stats['sharedVideos']}, superfavoritos x2: {stats['superFavorites']})")
+        print(f"Total ítems      : {stats['totalItems']} en items (+ {stats['backupItems']} en backupItems)")
+        print(
+            f"  - Vídeos       : {stats['videos']} en items "
+            f"(OK: {stats['videosLikelyOk']}, dudosos: {stats['videosUncertain']}) | "
+            f"{stats['backupVideos']} en backupItems "
+            f"(compartidos: {stats['sharedVideos']}, superfavoritos x2: {stats['superFavorites']})"
+        )
         print(f"  - Carpetas     : {stats['collections']}")
-        print(f"  - Sonidos      : {stats['sounds']}")
+        print(f"  - Sonidos      : {stats['sounds']} en items (+ {stats['backupSounds']} en backupItems)")
         print(f"  - Ubicaciones  : {stats['locations']}")
         print(f"  - Madrugada    : {stats['madrugadaItems']}")
         if stats.get("filteredOldItems"):
             print(f"  - Descartados por antigüedad : {stats['filteredOldItems']}")
         if args.validate:
-            print(f"  - Vídeos no disponibles      : {stats['removedInvalidVideos']}")
-            print(f"  - Sonidos no disponibles     : {stats['removedInvalidSounds']}")
+            print(f"  - Vídeos eliminados (404/no disp.)  : {stats['removedInvalidVideos']}")
+            print(f"  - Sonidos eliminados (404/no disp.) : {stats['removedInvalidSounds']}")
         return 0
     except FileNotFoundError as exc:
         print(f"[Error] {exc}", file=sys.stderr)

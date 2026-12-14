@@ -114,7 +114,12 @@
         </div>
 
         <div class="config-group">
-          <span class="config-group-title">Modos especiales</span>
+          <div class="config-group-header">
+            <span class="config-group-title">Modos especiales</span>
+            <div class="mini-links">
+              <button type="button" id="preset-only-videos" class="mini-link">Solo vídeos (100%)</button>
+            </div>
+          </div>
           <div class="toggles-list">
             <label class="toggle-item">
               <span>📁 Carpetas</span>
@@ -158,9 +163,18 @@
           </div>
         </div>
 
-        <div class="pool-summary">
-          <span style="color: var(--text-muted);">Disponibles con estos filtros</span>
-          <strong id="lobby-pool-count" style="color: var(--cyan);">0 ítems</strong>
+        <div class="pool-summary-box">
+          <div class="pool-summary-top">
+            <span style="color: var(--text-muted);">Disponibles con estos filtros</span>
+            <strong id="lobby-pool-count" style="color: var(--cyan);">0 ítems</strong>
+          </div>
+          <div id="lobby-pool-breakdown" class="pool-breakdown">
+            <span id="pool-stat-videos" class="pool-chip">🎬 Vídeos listos: 0</span>
+            <span id="pool-stat-folders" class="pool-chip">📁 Carpetas: 0</span>
+            <span id="pool-stat-sounds" class="pool-chip">🎵 Sonidos: 0</span>
+            <span id="pool-stat-locations" class="pool-chip">📍 Ubicaciones: 0</span>
+          </div>
+          <div id="lobby-pool-warning" class="pool-warning hidden"></div>
         </div>
 
         <button type="button" id="start-game-btn" class="btn btn-primary btn-lg btn-block" disabled>
