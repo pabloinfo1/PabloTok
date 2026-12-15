@@ -1261,6 +1261,15 @@ def build_dataset_from_dir(
                 od["isSuperFavorite"] = False
 
         temporal = finalize_temporal_fields(owner_details)
+        has_like = "like" in sources_set
+        has_favorite = "favorite" in sources_set
+        if has_like and has_favorite:
+            content_bucket = "both"
+        elif has_favorite:
+            content_bucket = "saved"
+        else:
+            content_bucket = "liked"
+
         video_items.append(
             {
                 "id": record["id"],
@@ -1271,6 +1280,9 @@ def build_dataset_from_dir(
                 "owners": owners,
                 "ownerDetails": owner_details,
                 "sources": sorted(sources_set),
+                "hasLike": has_like,
+                "hasFavorite": has_favorite,
+                "contentBucket": content_bucket,
                 "isSuperFavorite": len(super_fav_owners) > 0,
                 "superFavoriteOwners": super_fav_owners,
                 **temporal,
@@ -1291,6 +1303,7 @@ def build_dataset_from_dir(
                 "owners": owners,
                 "ownerDetails": owner_details,
                 "sources": ["collection"],
+                "contentBucket": "special",
                 "isSuperFavorite": False,
                 "superFavoriteOwners": [],
                 **temporal,
@@ -1312,6 +1325,7 @@ def build_dataset_from_dir(
                 "owners": owners,
                 "ownerDetails": owner_details,
                 "sources": ["sound"],
+                "contentBucket": "special",
                 "isSuperFavorite": False,
                 "superFavoriteOwners": [],
                 **temporal,
@@ -1331,6 +1345,7 @@ def build_dataset_from_dir(
                 "owners": owners,
                 "ownerDetails": owner_details,
                 "sources": ["location"],
+                "contentBucket": "special",
                 "isSuperFavorite": False,
                 "superFavoriteOwners": [],
                 **temporal,
@@ -1429,9 +1444,12 @@ def build_dataset_from_dir(
     final_videos = [i for i in all_items if i["type"] == "video"]
     backup_videos = [i for i in backup_items if i["type"] == "video"]
     backup_sounds = [i for i in backup_items if i["type"] == "sound"]
+    final_liked_videos = sum(1 for v in final_videos if v.get("hasLike") or "like" in v.get("sources", []))
+    final_saved_videos = sum(1 for v in final_videos if v.get("hasFavorite") or "favorite" in v.get("sources", []))
+    final_special_items = sum(1 for i in all_items if i["type"] in ("collection", "sound", "location"))
 
     dataset = {
-        "version": 2,
+        "version": 3,
         "generatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "filtersApplied": {
             "minYear": min_year if min_year > 0 else None,
@@ -1444,6 +1462,9 @@ def build_dataset_from_dir(
             "totalItems": len(all_items),
             "backupItems": len(backup_items),
             "videos": len(final_videos),
+            "likedVideos": final_liked_videos,
+            "savedVideos": final_saved_videos,
+            "specialItems": final_special_items,
             "videosLikelyOk": sum(1 for v in final_videos if v.get("embedLikelyOk", True)),
             "videosUncertain": sum(1 for v in final_videos if not v.get("embedLikelyOk", True)),
             "backupVideos": len(backup_videos),
@@ -1783,13 +1804,15 @@ def main() -> int:
         print(f"Total ítems      : {stats['totalItems']} en items (+ {stats['backupItems']} en backupItems)")
         print(
             f"  - Vídeos       : {stats['videos']} en items "
-            f"(OK: {stats['videosLikelyOk']}, dudosos: {stats['videosUncertain']}) | "
+            f"(Me gusta: {stats['likedVideos']}, Guardados: {stats['savedVideos']}, "
+            f"OK: {stats['videosLikelyOk']}, dudosos: {stats['videosUncertain']}) | "
             f"{stats['backupVideos']} en backupItems "
             f"(compartidos: {stats['sharedVideos']}, superfavoritos x2: {stats['superFavorites']})"
         )
-        print(f"  - Carpetas     : {stats['collections']}")
-        print(f"  - Sonidos      : {stats['sounds']} en items (+ {stats['backupSounds']} en backupItems)")
-        print(f"  - Ubicaciones  : {stats['locations']}")
+        print(
+            f"  - Especiales   : {stats['specialItems']} en items "
+            f"(Carpetas: {stats['collections']}, Sonidos: {stats['sounds']} + {stats['backupSounds']} reserva, Ubicaciones: {stats['locations']})"
+        )
         print(f"  - Madrugada    : {stats['madrugadaItems']}")
         if stats.get("filteredOldItems"):
             print(f"  - Descartados por antigüedad : {stats['filteredOldItems']}")

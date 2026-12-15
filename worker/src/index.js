@@ -206,12 +206,17 @@ function defaultRoomState(roomCode = "") {
       activePlayers: [],
       roundsPerBatch: 10,
       roundDuration: 30,
+      includeLikedVideos: true,
+      includeSavedVideos: true,
       includeCollections: true,
       includeSounds: true,
       includeLocations: true,
       includeSuperFavorites: true,
       madrugadaOnly: false,
       yearFilter: "all",
+      mixLikedPct: 70,
+      mixSavedPct: 20,
+      mixSpecialPct: 10,
     },
     allFriends: [],
     availableYears: [],
@@ -426,6 +431,8 @@ export class GameRoom extends DurableObject {
 
     const source = options.source || "all"; // "dataset" | "backup" | "all"
     const onlyType = options.onlyType || null;
+    const videoOrigin = options.videoOrigin || "any"; // "liked" | "saved" | "any"
+    const ignoreVideoSourceToggles = Boolean(options.ignoreVideoSourceToggles);
     const extraExclude = options.extraExcludeIds || null;
 
     const playedSet = new Set(this.stateData.playedIds || []);
@@ -529,6 +536,34 @@ export class GameRoom extends DurableObject {
         for (const s of item.sources) sourcesSet.add(s);
       }
 
+      const hasLike = sourcesSet.has("like") || (item.type === "video" && Boolean(item.hasLike) && sourcesSet.size === 0);
+      const hasFavorite =
+        sourcesSet.has("favorite") || (item.type === "video" && Boolean(item.hasFavorite) && sourcesSet.size === 0);
+
+      if (item.type === "video") {
+        const allowLiked = cfg.includeLikedVideos !== false;
+        const allowSaved = cfg.includeSavedVideos !== false;
+
+        if (videoOrigin === "liked" && !hasLike) continue;
+        if (videoOrigin === "saved" && !hasFavorite) continue;
+
+        if (!ignoreVideoSourceToggles) {
+          const matchesEnabledSource = (allowLiked && hasLike) || (allowSaved && hasFavorite);
+          // Fallback si el vídeo no trae metadatos de source (compatibilidad legada)
+          const untaggedVideo = !hasLike && !hasFavorite && (allowLiked || allowSaved);
+          if (!matchesEnabledSource && !untaggedVideo) continue;
+        }
+      }
+
+      const contentBucket =
+        item.type !== "video"
+          ? "special"
+          : hasLike && hasFavorite
+            ? "both"
+            : hasFavorite
+              ? "saved"
+              : "liked";
+
       const effectiveSuperFav = Boolean(cfg.includeSuperFavorites && superFavOwners.length > 0);
 
       eligible.push({
@@ -544,6 +579,9 @@ export class GameRoom extends DurableObject {
         owners: effectiveOwners,
         ownerDetails: filteredOwnerDetails,
         sources: [...sourcesSet],
+        hasLike,
+        hasFavorite,
+        contentBucket,
         isSuperFavorite: effectiveSuperFav,
         superFavoriteOwners: effectiveSuperFav ? superFavOwners : [],
         date: earliestDate,
@@ -559,8 +597,84 @@ export class GameRoom extends DurableObject {
   }
 
   /**
-   * Calcula el conteo real de ítems disponibles por tipo según los jugadores y filtros actuales
-   * (más el respaldo de vídeos si se relajan fecha/madrugada).
+   * Calcula las cuotas exactas por categoría (70% Me gusta / 20% Guardados / 10% Especiales por defecto)
+   * normalizando automáticamente los pesos según qué modos estén activados.
+   */
+  computeMixQuotas(count, cfg) {
+    const likedOn = cfg.includeLikedVideos !== false;
+    const savedOn = cfg.includeSavedVideos !== false;
+    const specialOn = Boolean(cfg.includeCollections || cfg.includeSounds || cfg.includeLocations);
+
+    const wLiked = likedOn ? Math.max(0, Number(cfg.mixLikedPct ?? 70)) : 0;
+    const wSaved = savedOn ? Math.max(0, Number(cfg.mixSavedPct ?? 20)) : 0;
+    const wSpecial = specialOn ? Math.max(0, Number(cfg.mixSpecialPct ?? 10)) : 0;
+
+    let totalWeight = wLiked + wSaved + wSpecial;
+    if (totalWeight <= 0) {
+      // Si el usuario puso todos los pesos a 0 pero dejó algún toggle activo, usar pesos por defecto
+      const fbLiked = likedOn ? 70 : 0;
+      const fbSaved = savedOn ? 20 : 0;
+      const fbSpecial = specialOn ? 10 : 0;
+      totalWeight = fbLiked + fbSaved + fbSpecial;
+      if (totalWeight <= 0) {
+        return { liked: 0, saved: 0, special: 0 };
+      }
+      return this.allocateByWeights(count, [
+        { key: "liked", weight: fbLiked, priority: 3 },
+        { key: "saved", weight: fbSaved, priority: 2 },
+        { key: "special", weight: fbSpecial, priority: 1 },
+      ]);
+    }
+
+    return this.allocateByWeights(count, [
+      { key: "liked", weight: wLiked, priority: 3 },
+      { key: "saved", weight: wSaved, priority: 2 },
+      { key: "special", weight: wSpecial, priority: 1 },
+    ]);
+  }
+
+  allocateByWeights(totalSlots, entries) {
+    const active = entries.filter((e) => e.weight > 0);
+    const result = { liked: 0, saved: 0, special: 0 };
+    if (totalSlots <= 0 || active.length === 0) return result;
+
+    const sumWeights = active.reduce((acc, e) => acc + e.weight, 0);
+    const items = active.map((e) => {
+      const exact = (totalSlots * e.weight) / sumWeights;
+      const floorVal = Math.floor(exact);
+      return {
+        key: e.key,
+        floorVal,
+        remainder: exact - floorVal,
+        priority: e.priority,
+      };
+    });
+
+    let assigned = 0;
+    for (const item of items) {
+      result[item.key] = item.floorVal;
+      assigned += item.floorVal;
+    }
+
+    let remaining = totalSlots - assigned;
+    items.sort((a, b) => {
+      if (Math.abs(b.remainder - a.remainder) > 1e-9) return b.remainder - a.remainder;
+      return b.priority - a.priority;
+    });
+
+    let idx = 0;
+    while (remaining > 0 && items.length > 0) {
+      result[items[idx % items.length].key] += 1;
+      remaining -= 1;
+      idx += 1;
+    }
+
+    return result;
+  }
+
+  /**
+   * Calcula el conteo real de ítems disponibles por tipo y origen (Me gusta / Guardados / Especiales)
+   * según los jugadores y filtros actuales (más respaldo de vídeos si se relajan fecha/madrugada).
    */
   getPoolBreakdown(configOverride = null) {
     const cfg = configOverride || this.stateData.config;
@@ -570,6 +684,9 @@ export class GameRoom extends DurableObject {
     const allEligible = [...primaryEligible, ...backupEligible];
 
     let videos = 0;
+    let likedVideos = 0;
+    let savedVideos = 0;
+    let superFavVideos = 0;
     let videosPrimary = 0;
     let videosBackup = 0;
     let videosLikelyOk = 0;
@@ -586,6 +703,9 @@ export class GameRoom extends DurableObject {
     for (const item of allEligible) {
       if (item.type === "video") {
         videos++;
+        if (item.hasLike) likedVideos++;
+        if (item.hasFavorite) savedVideos++;
+        if (item.isSuperFavorite) superFavVideos++;
         if (item.embedLikelyOk !== false) videosLikelyOk++;
       } else if (item.type === "collection") {
         folders++;
@@ -596,14 +716,20 @@ export class GameRoom extends DurableObject {
       }
     }
 
-    const relaxedVideos = this.getEligibleItems(
-      { ...cfg, madrugadaOnly: false, yearFilter: "all" },
-      { source: "all", onlyType: "video" }
-    ).length;
+    const videosEnabled = cfg.includeLikedVideos !== false || cfg.includeSavedVideos !== false;
+    const relaxedVideos = videosEnabled
+      ? this.getEligibleItems(
+          { ...cfg, madrugadaOnly: false, yearFilter: "all" },
+          { source: "all", onlyType: "video" }
+        ).length
+      : 0;
 
     return {
       total: allEligible.length,
       videos,
+      likedVideos,
+      savedVideos,
+      superFavVideos,
       videosPrimary,
       videosBackup,
       videosLikelyOk,
@@ -611,6 +737,7 @@ export class GameRoom extends DurableObject {
       collections: folders,
       sounds,
       locations,
+      specialTotal: folders + sounds + locations,
       videosRelaxed: relaxedVideos,
     };
   }
@@ -618,12 +745,12 @@ export class GameRoom extends DurableObject {
   /**
    * Reúne vídeos no jugados ni rotos con relajación progresiva de filtros
    * antes de caer jamás en rondas solo de carpetas:
-   *  1) dataset con filtros activos (priorizando embedLikelyOk=true)
+   *  1) dataset con filtros activos (priorizando embedLikelyOk=true y bucket puro)
    *  2) backupPool con filtros activos
    *  3) relajar madrugadaOnly (manteniendo año) en dataset + backupPool
    *  4) relajar yearFilter (y luego ambos) en dataset + backupPool
    */
-  collectVideosWithFallback(neededCount, extraExcludeIds = null) {
+  collectVideosWithFallback(neededCount, extraExcludeIds = null, videoOrigin = "any") {
     const cfg = this.stateData.config;
     const seen = new Set(extraExcludeIds || []);
     const collected = [];
@@ -631,22 +758,47 @@ export class GameRoom extends DurableObject {
 
     const addFromPool = (items, isRelaxedTier = false) => {
       if (collected.length >= neededCount) return;
-      const confirmed = shuffleInPlace(items.filter((i) => i.embedLikelyOk !== false && !seen.has(i.id)));
-      const uncertain = shuffleInPlace(items.filter((i) => i.embedLikelyOk === false && !seen.has(i.id)));
-      for (const item of [...confirmed, ...uncertain]) {
+      // Para 'liked', priorizar solo Me gusta antes de Superfavoritos para reservar guardados al bucket 20%.
+      // Para 'saved', priorizar guardados puros y superfavoritos.
+      const rankItem = (i) => {
+        const okRank = i.embedLikelyOk !== false ? 2 : 0;
+        if (videoOrigin === "liked") {
+          return okRank + (i.contentBucket === "liked" ? 1 : 0);
+        }
+        if (videoOrigin === "saved") {
+          return okRank + (i.contentBucket === "saved" ? 1 : 0);
+        }
+        return okRank;
+      };
+
+      const buckets = new Map();
+      for (const item of items) {
         if (seen.has(item.id)) continue;
-        seen.add(item.id);
-        collected.push(item);
-        if (isRelaxedTier) relaxedFilters = true;
+        const r = rankItem(item);
+        if (!buckets.has(r)) buckets.set(r, []);
+        buckets.get(r).push(item);
+      }
+
+      const sortedRanks = [...buckets.keys()].sort((a, b) => b - a);
+      for (const r of sortedRanks) {
+        const shuffled = shuffleInPlace(buckets.get(r));
+        for (const item of shuffled) {
+          if (seen.has(item.id)) continue;
+          seen.add(item.id);
+          collected.push(item);
+          if (isRelaxedTier) relaxedFilters = true;
+        }
       }
     };
 
+    const optsBase = { onlyType: "video", videoOrigin, ignoreVideoSourceToggles: videoOrigin !== "any" };
+
     // Tier 1: dataset estricto
-    addFromPool(this.getEligibleItems(cfg, { source: "dataset", onlyType: "video", extraExcludeIds: seen }), false);
+    addFromPool(this.getEligibleItems(cfg, { ...optsBase, source: "dataset", extraExcludeIds: seen }), false);
     if (collected.length >= neededCount) return { videos: collected, relaxedFilters };
 
     // Tier 2: backupPool estricto
-    addFromPool(this.getEligibleItems(cfg, { source: "backup", onlyType: "video", extraExcludeIds: seen }), false);
+    addFromPool(this.getEligibleItems(cfg, { ...optsBase, source: "backup", extraExcludeIds: seen }), false);
     if (collected.length >= neededCount) return { videos: collected, relaxedFilters };
 
     // Tier 3: relajar madrugadaOnly manteniendo yearFilter
@@ -654,7 +806,7 @@ export class GameRoom extends DurableObject {
       addFromPool(
         this.getEligibleItems(
           { ...cfg, madrugadaOnly: false },
-          { source: "all", onlyType: "video", extraExcludeIds: seen }
+          { ...optsBase, source: "all", extraExcludeIds: seen }
         ),
         true
       );
@@ -666,7 +818,7 @@ export class GameRoom extends DurableObject {
       addFromPool(
         this.getEligibleItems(
           { ...cfg, yearFilter: "all" },
-          { source: "all", onlyType: "video", extraExcludeIds: seen }
+          { ...optsBase, source: "all", extraExcludeIds: seen }
         ),
         true
       );
@@ -678,7 +830,7 @@ export class GameRoom extends DurableObject {
       addFromPool(
         this.getEligibleItems(
           { ...cfg, madrugadaOnly: false, yearFilter: "all" },
-          { source: "all", onlyType: "video", extraExcludeIds: seen }
+          { ...optsBase, source: "all", extraExcludeIds: seen }
         ),
         true
       );
@@ -688,25 +840,27 @@ export class GameRoom extends DurableObject {
   }
 
   /**
-   * Selección inteligente de tanda de N rondas con prioridad absoluta a vídeos:
-   * - 75%–80% vídeos (o 100% si no hay rondas especiales activas) siempre que existan vídeos disponibles.
-   * - Rondas especiales (carpetas / sonidos / ubicaciones) limitadas al 20%–25% máximo, nunca desplazando vídeos.
-   * - Si faltan vídeos con los filtros estrictos, tira primero de backupPool y relaja fecha/madrugada
-   *   antes de recurrir a carpetas.
+   * Selección inteligente de tanda de N rondas con distribución configurable:
+   * - 70% vídeos con Me gusta (Like List / ItemFavoriteList)
+   * - 20% vídeos Guardados (Favorite Videos / FavoriteVideoList, priorizando guardados y superfavoritos x2)
+   * - 10% Carpetas, Sonidos y Ubicaciones (FavoriteCollectionList / FavoriteSoundList / FavoriteLocationList)
+   * Si falta contenido en algún bloque, rellena automáticamente con los otros grupos de vídeos disponibles
+   * y relajación progresiva / backupPool antes de recurrir a carpetas.
    */
   selectSmartBatch(count) {
     const cfg = this.stateData.config;
-    const hasSpecialEnabled = Boolean(cfg.includeCollections || cfg.includeSounds || cfg.includeLocations);
+    const likedOn = cfg.includeLikedVideos !== false;
+    const savedOn = cfg.includeSavedVideos !== false;
+    const specialOn = Boolean(cfg.includeCollections || cfg.includeSounds || cfg.includeLocations);
 
-    // Máximo 20%–25% para especiales (carpetas/sonidos/ubicaciones); 75%–80% o 100% vídeos
-    const minVideoTarget = hasSpecialEnabled ? Math.ceil(count * 0.75) : count;
-    const maxSpecialSlots = hasSpecialEnabled ? Math.min(Math.floor(count * 0.25), Math.max(0, count - minVideoTarget)) : 0;
+    const quotas = this.computeMixQuotas(count, cfg);
 
-    // 1. Obtener pool amplio de vídeos (con respaldo y relajación progresiva si hiciera falta)
-    const { videos: videoPool } = this.collectVideosWithFallback(count);
+    // 1. Obtener pools de vídeos Me gusta (70%) y Guardados (20%) con respaldo y relajación progresiva
+    const likedPool = likedOn ? this.collectVideosWithFallback(count, null, "liked").videos : [];
+    const savedPool = savedOn ? this.collectVideosWithFallback(count, null, "saved").videos : [];
 
-    // 2. Obtener ítems especiales activos (solo si están habilitados)
-    const specialEligible = hasSpecialEnabled
+    // 2. Obtener ítems especiales activos (10%: Carpetas, Sonidos y Ubicaciones)
+    const specialEligible = specialOn
       ? this.getEligibleItems(cfg, { source: "all" }).filter((i) => i.type !== "video")
       : [];
 
@@ -733,13 +887,14 @@ export class GameRoom extends DurableObject {
       }
     }
 
-    const totalAvailable = videoPool.length + interleavedSpecials.length;
-    if (totalAvailable === 0) return [];
+    const uniqueAvailableIds = new Set([
+      ...likedPool.map((i) => i.id),
+      ...savedPool.map((i) => i.id),
+      ...interleavedSpecials.map((i) => i.id),
+    ]);
+    if (uniqueAvailableIds.size === 0) return [];
 
-    const targetCount = Math.min(count, totalAvailable);
-    const actualSpecialLimit = Math.min(maxSpecialSlots, interleavedSpecials.length);
-    const videoTarget = Math.min(videoPool.length, targetCount - actualSpecialLimit);
-
+    const targetCount = Math.min(count, uniqueAvailableIds.size);
     const chosen = [];
     const chosenIds = new Set();
 
@@ -755,56 +910,103 @@ export class GameRoom extends DurableObject {
       return picked;
     };
 
-    // --- FASE A: Rellenar primero las rondas de VÍDEO (75%–100%) ---
-    if (videoTarget > 0) {
-      // Mantener prioridad a embedLikelyOk=true primero dentro de cada subcategoría
-      const sortVideoPref = (list) => [
-        ...shuffleInPlace(list.filter((i) => i.embedLikelyOk !== false)),
-        ...shuffleInPlace(list.filter((i) => i.embedLikelyOk === false)),
-      ];
-      const sharedVideos = sortVideoPref(videoPool.filter((i) => i.owners.length > 1));
-      const superFavVideos = sortVideoPref(videoPool.filter((i) => i.isSuperFavorite));
-      const allVideosOrdered = sortVideoPref(videoPool);
+    const orderVideoSubpool = (pool, preferSavedPure = false) => {
+      const ok = pool.filter((i) => i.embedLikelyOk !== false);
+      const unc = pool.filter((i) => i.embedLikelyOk === false);
+      const sortSub = (list) => {
+        if (preferSavedPure) {
+          // Guardados: priorizar Superfavoritos (x2) + guardados puros + compartidos
+          const pureOrSuper = shuffleInPlace(list.filter((i) => i.contentBucket === "saved" || i.isSuperFavorite));
+          const rest = shuffleInPlace(list.filter((i) => !(i.contentBucket === "saved" || i.isSuperFavorite)));
+          return [...pureOrSuper, ...rest];
+        }
+        // Me gusta: priorizar vídeos de Me gusta puros (reservando los guardados puros para el 20%) y compartidos
+        const pureLiked = shuffleInPlace(list.filter((i) => i.contentBucket === "liked"));
+        const sharedBoth = shuffleInPlace(list.filter((i) => i.contentBucket !== "liked"));
+        return [...pureLiked, ...sharedBoth];
+      };
+      return [...sortSub(ok), ...sortSub(unc)];
+    };
 
-      const sharedQuota = sharedVideos.length > 0 ? Math.max(1, Math.round(videoTarget * 0.25)) : 0;
-      pickFrom(sharedVideos, sharedQuota, videoTarget);
+    const pickVideosWithVariety = (pool, limit, preferSavedPure = false) => {
+      if (limit <= 0 || pool.length === 0 || chosen.length >= targetCount) return 0;
+      const ordered = orderVideoSubpool(pool, preferSavedPure);
+      const capTotal = Math.min(targetCount, chosen.length + limit);
+      let picked = 0;
 
-      if (cfg.includeSuperFavorites && superFavVideos.length > 0) {
-        const superQuota = Math.max(1, Math.round(videoTarget * 0.2));
-        pickFrom(superFavVideos, superQuota, videoTarget);
+      // Priorizar ~25% vídeos compartidos dentro de este bloque si hay varios amigos
+      const shared = ordered.filter((i) => i.owners.length > 1);
+      if (shared.length > 0) {
+        picked += pickFrom(shared, Math.max(1, Math.round(limit * 0.25)), capTotal);
       }
 
-      // Completar el resto de slots de vídeo
-      pickFrom(allVideosOrdered, videoTarget - chosen.length, videoTarget);
+      // En bloque Guardados (o si hay Superfavoritos activos), priorizar algunos Superfavoritos x2
+      if (cfg.includeSuperFavorites && picked < limit) {
+        const superFavs = ordered.filter((i) => i.isSuperFavorite);
+        if (superFavs.length > 0) {
+          const superQuota = preferSavedPure ? Math.max(1, Math.round(limit * 0.4)) : Math.max(1, Math.round(limit * 0.15));
+          picked += pickFrom(superFavs, Math.min(limit - picked, superQuota), capTotal);
+        }
+      }
+
+      if (picked < limit) {
+        picked += pickFrom(ordered, limit - picked, capTotal);
+      }
+      return picked;
+    };
+
+    // --- FASE 1: 70% Vídeos con Me gusta ---
+    if (quotas.liked > 0 && likedPool.length > 0) {
+      pickVideosWithVariety(likedPool, quotas.liked, false);
     }
 
-    // --- FASE B: Añadir especiales (tope estricto 20%–25%) ---
-    if (actualSpecialLimit > 0 && chosen.length < targetCount) {
-      pickFrom(interleavedSpecials, actualSpecialLimit, targetCount);
+    // --- FASE 2: 20% Vídeos Guardados ---
+    if (quotas.saved > 0 && savedPool.length > 0) {
+      pickVideosWithVariety(savedPool, quotas.saved, true);
     }
 
-    // --- FASE C: Si aún faltan rondas, priorizar más vídeos antes que carpetas ---
-    if (chosen.length < targetCount) {
-      pickFrom(videoPool, targetCount - chosen.length, targetCount);
+    // --- FASE 3: 10% Especiales (Carpetas, Sonidos y Ubicaciones) ---
+    if (quotas.special > 0 && interleavedSpecials.length > 0 && chosen.length < targetCount) {
+      pickFrom(interleavedSpecials, quotas.special, targetCount);
     }
-    if (chosen.length < targetCount) {
+
+    // --- FASE 4: Relleno automático si faltó algún grupo (siempre priorizando vídeos antes que carpetas) ---
+    if (chosen.length < targetCount && likedPool.length > 0) {
+      pickVideosWithVariety(likedPool, targetCount - chosen.length, false);
+    }
+    if (chosen.length < targetCount && savedPool.length > 0) {
+      pickVideosWithVariety(savedPool, targetCount - chosen.length, true);
+    }
+    if (chosen.length < targetCount && (likedOn || savedOn)) {
+      const anyMoreVideos = this.collectVideosWithFallback(targetCount - chosen.length, chosenIds, "any").videos;
+      pickFrom(anyMoreVideos, targetCount - chosen.length, targetCount);
+    }
+    if (chosen.length < targetCount && interleavedSpecials.length > 0) {
       pickFrom(interleavedSpecials, targetCount - chosen.length, targetCount);
     }
 
-    // Mezclar orden final para que especiales y x2 sorprendan
+    // Mezclar orden final para que Me gusta, Guardados, Superfavoritos x2 y Especiales se intercalen
     return shuffleInPlace(chosen);
   }
 
   /**
    * Busca un sustituto válido inmediato para un ítem roto sin repetir nada de
    * playedIds, brokenIds ni rondas ya planificadas en la tanda actual.
-   * Si se sustituye un vídeo, busca primero en backupPool/dataset de vídeos (y relaja
-   * fecha/madrugada si es necesario) antes de cambiar de tipo.
+   * Si se sustituye un vídeo, intenta conservar primero su mismo origen (Me gusta / Guardados)
+   * desde backupPool/dataset y relaja filtros temporales antes de cambiar de tipo.
    */
   findReplacementItem(brokenRound) {
     const cfg = this.stateData.config;
     const queuedIds = new Set((this.stateData.batch || []).map((r) => r && r.id).filter(Boolean));
     const preferredType = brokenRound?.type || null;
+    const preferredOrigin =
+      preferredType === "video"
+        ? brokenRound.contentBucket === "saved"
+          ? "saved"
+          : brokenRound.contentBucket === "liked"
+            ? "liked"
+            : "any"
+        : "any";
 
     const pickBest = (candidates) => {
       if (!candidates || candidates.length === 0) return null;
@@ -820,33 +1022,41 @@ export class GameRoom extends DurableObject {
     };
 
     const searchSteps = [];
-    if (preferredType) {
-      searchSteps.push({ cfg, source: "backup", onlyType: preferredType });
-      searchSteps.push({ cfg, source: "dataset", onlyType: preferredType });
-      if (preferredType === "video") {
-        if (cfg.madrugadaOnly) {
-          searchSteps.push({ cfg: { ...cfg, madrugadaOnly: false }, source: "all", onlyType: "video" });
-        }
-        if (cfg.yearFilter && cfg.yearFilter !== "all") {
-          searchSteps.push({ cfg: { ...cfg, yearFilter: "all" }, source: "all", onlyType: "video" });
-        }
-        if (cfg.madrugadaOnly && cfg.yearFilter && cfg.yearFilter !== "all") {
-          searchSteps.push({ cfg: { ...cfg, madrugadaOnly: false, yearFilter: "all" }, source: "all", onlyType: "video" });
-        }
+    if (preferredType === "video") {
+      if (preferredOrigin !== "any") {
+        searchSteps.push({ cfg, source: "backup", onlyType: "video", videoOrigin: preferredOrigin });
+        searchSteps.push({ cfg, source: "dataset", onlyType: "video", videoOrigin: preferredOrigin });
       }
+      searchSteps.push({ cfg, source: "backup", onlyType: "video", videoOrigin: "any" });
+      searchSteps.push({ cfg, source: "dataset", onlyType: "video", videoOrigin: "any" });
+      if (cfg.madrugadaOnly) {
+        searchSteps.push({ cfg: { ...cfg, madrugadaOnly: false }, source: "all", onlyType: "video", videoOrigin: "any" });
+      }
+      if (cfg.yearFilter && cfg.yearFilter !== "all") {
+        searchSteps.push({ cfg: { ...cfg, yearFilter: "all" }, source: "all", onlyType: "video", videoOrigin: "any" });
+      }
+      if (cfg.madrugadaOnly && cfg.yearFilter && cfg.yearFilter !== "all") {
+        searchSteps.push({
+          cfg: { ...cfg, madrugadaOnly: false, yearFilter: "all" },
+          source: "all",
+          onlyType: "video",
+          videoOrigin: "any",
+        });
+      }
+    } else if (preferredType) {
+      searchSteps.push({ cfg, source: "backup", onlyType: preferredType, videoOrigin: "any" });
+      searchSteps.push({ cfg, source: "dataset", onlyType: preferredType, videoOrigin: "any" });
+      searchSteps.push({ cfg, source: "backup", onlyType: "video", videoOrigin: "any" });
+      searchSteps.push({ cfg, source: "dataset", onlyType: "video", videoOrigin: "any" });
     }
-    // Antes de caer en carpetas si era un sonido roto, preferir un vídeo válido
-    if (preferredType !== "video") {
-      searchSteps.push({ cfg, source: "backup", onlyType: "video" });
-      searchSteps.push({ cfg, source: "dataset", onlyType: "video" });
-    }
-    searchSteps.push({ cfg, source: "backup", onlyType: null });
-    searchSteps.push({ cfg, source: "dataset", onlyType: null });
+    searchSteps.push({ cfg, source: "backup", onlyType: null, videoOrigin: "any" });
+    searchSteps.push({ cfg, source: "dataset", onlyType: null, videoOrigin: "any" });
 
     for (const step of searchSteps) {
       const candidates = this.getEligibleItems(step.cfg, {
         source: step.source,
         onlyType: step.onlyType,
+        videoOrigin: step.videoOrigin,
         extraExcludeIds: queuedIds,
       });
       const picked = pickBest(candidates);
@@ -1289,6 +1499,8 @@ export class GameRoom extends DurableObject {
       if (Number.isFinite(s) && s >= 10 && s <= 120) current.roundDuration = Math.round(s);
     }
     for (const key of [
+      "includeLikedVideos",
+      "includeSavedVideos",
       "includeCollections",
       "includeSounds",
       "includeLocations",
@@ -1297,6 +1509,14 @@ export class GameRoom extends DurableObject {
     ]) {
       if (typeof newCfg[key] === "boolean") {
         current[key] = newCfg[key];
+      }
+    }
+    for (const pctKey of ["mixLikedPct", "mixSavedPct", "mixSpecialPct"]) {
+      if (newCfg[pctKey] !== undefined) {
+        const val = Number(newCfg[pctKey]);
+        if (Number.isFinite(val) && val >= 0 && val <= 100) {
+          current[pctKey] = Math.round(val);
+        }
       }
     }
     if (newCfg.yearFilter !== undefined) {
@@ -1411,6 +1631,20 @@ export class GameRoom extends DurableObject {
       }
 
       case "NEXT_BATCH": {
+        if (data.config && typeof data.config === "object") {
+          this.applyConfigUpdate(data.config);
+        }
+        if (data.roundsPerBatch) {
+          this.applyConfigUpdate({ roundsPerBatch: data.roundsPerBatch });
+        }
+        if (this.stateData.config.activePlayers.length === 0) {
+          this.safeSend(ws, {
+            type: "ERROR",
+            code: "NO_ACTIVE_FRIENDS",
+            message: "Selecciona al menos un amigo antes de lanzar la nueva tanda.",
+          });
+          return;
+        }
         if (data.resetScores) {
           for (const p of Object.values(this.stateData.players)) {
             p.score = 0;
@@ -1420,15 +1654,12 @@ export class GameRoom extends DurableObject {
             p.fastestCorrectMs = null;
           }
         }
-        if (data.roundsPerBatch) {
-          this.applyConfigUpdate({ roundsPerBatch: data.roundsPerBatch });
-        }
         const batch = this.selectSmartBatch(this.stateData.config.roundsPerBatch);
         if (batch.length === 0) {
           this.safeSend(ws, {
             type: "ERROR",
             code: "NO_MORE_ITEMS",
-            message: "¡Ya habéis jugado todos los elementos disponibles sin repetir!",
+            message: "¡Ya habéis jugado todos los elementos disponibles con estos filtros sin repetir!",
           });
           return;
         }

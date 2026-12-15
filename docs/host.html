@@ -70,8 +70,18 @@
         </div>
       </div>
 
-      <!-- Derecha: Configuración de partida -->
+      <!-- Derecha: Configuración de partida (inicial y siguiente tanda) -->
       <aside class="card config-card">
+        <div id="next-batch-banner" class="next-batch-banner hidden">
+          <div>
+            <strong id="next-batch-title">🔁 Configurar nueva tanda</strong>
+            <div id="next-batch-subtitle" style="font-size: 0.82rem; color: var(--text-muted); margin-top: 2px;">
+              Sin repetir los vídeos ya jugados en esta sesión.
+            </div>
+          </div>
+          <button type="button" id="back-to-podium-btn" class="btn btn-ghost btn-sm">← Volver al podio</button>
+        </div>
+
         <div class="config-group">
           <div class="config-group-header">
             <span class="config-group-title">¿Quién juega hoy?</span>
@@ -115,12 +125,29 @@
 
         <div class="config-group">
           <div class="config-group-header">
-            <span class="config-group-title">Modos especiales</span>
+            <span class="config-group-title">Contenido y modos</span>
             <div class="mini-links">
-              <button type="button" id="preset-only-videos" class="mini-link">Solo vídeos (100%)</button>
+              <button type="button" id="preset-mix-default" class="mini-link">70 / 20 / 10</button>
+              <button type="button" id="preset-only-videos" class="mini-link">Solo vídeos</button>
             </div>
           </div>
           <div class="toggles-list">
+            <label class="toggle-item">
+              <span>❤️ Vídeos Me gusta</span>
+              <span class="switch">
+                <input type="checkbox" id="toggle-liked" checked />
+                <span class="switch-slider"></span>
+              </span>
+            </label>
+
+            <label class="toggle-item">
+              <span>🔖 Vídeos Guardados</span>
+              <span class="switch">
+                <input type="checkbox" id="toggle-saved" checked />
+                <span class="switch-slider"></span>
+              </span>
+            </label>
+
             <label class="toggle-item">
               <span>📁 Carpetas</span>
               <span class="switch">
@@ -161,6 +188,22 @@
               </span>
             </label>
           </div>
+
+          <!-- Proporción configurable 70 / 20 / 10 -->
+          <div class="mix-ratio-grid" aria-label="Proporción de contenido">
+            <label class="mix-field">
+              <span>❤️ Me gusta %</span>
+              <input id="mix-liked-pct" class="mix-input" type="number" min="0" max="100" step="5" value="70" />
+            </label>
+            <label class="mix-field">
+              <span>🔖 Guardados %</span>
+              <input id="mix-saved-pct" class="mix-input" type="number" min="0" max="100" step="5" value="20" />
+            </label>
+            <label class="mix-field">
+              <span>📁🎵📍 Esp. %</span>
+              <input id="mix-special-pct" class="mix-input" type="number" min="0" max="100" step="5" value="10" />
+            </label>
+          </div>
         </div>
 
         <div class="pool-summary-box">
@@ -169,13 +212,23 @@
             <strong id="lobby-pool-count" style="color: var(--cyan);">0 ítems</strong>
           </div>
           <div id="lobby-pool-breakdown" class="pool-breakdown">
-            <span id="pool-stat-videos" class="pool-chip">🎬 Vídeos listos: 0</span>
+            <span id="pool-stat-videos" class="pool-chip">🎬 Vídeos: 0</span>
+            <span id="pool-stat-liked" class="pool-chip">❤️ Me gusta: 0</span>
+            <span id="pool-stat-saved" class="pool-chip">🔖 Guardados: 0</span>
             <span id="pool-stat-folders" class="pool-chip">📁 Carpetas: 0</span>
             <span id="pool-stat-sounds" class="pool-chip">🎵 Sonidos: 0</span>
             <span id="pool-stat-locations" class="pool-chip">📍 Ubicaciones: 0</span>
           </div>
           <div id="lobby-pool-warning" class="pool-warning hidden"></div>
         </div>
+
+        <label id="lobby-reset-scores-row" class="toggle-item hidden">
+          <span>Reiniciar puntuaciones a 0 para la nueva tanda</span>
+          <span class="switch">
+            <input type="checkbox" id="lobby-reset-scores" />
+            <span class="switch-slider"></span>
+          </span>
+        </label>
 
         <button type="button" id="start-game-btn" class="btn btn-primary btn-lg btn-block" disabled>
           🚀 Empezar partida
@@ -211,26 +264,6 @@
 
           <!-- Reproductor embebido TikTok (para rondas de vídeo) -->
           <div id="stage-video-container" class="video-wrapper hidden">
-            <div class="video-overlay-actions">
-              <a
-                id="stage-open-tiktok"
-                class="open-tiktok-btn"
-                href="#"
-                target="_blank"
-                rel="noopener noreferrer"
-                title="Abrir en TikTok en una nueva pestaña si el embed falla"
-              >
-                ↗ Abrir en TikTok
-              </a>
-              <button
-                type="button"
-                id="stage-skip-broken-video"
-                class="skip-broken-btn"
-                title="Marcar vídeo como no disponible y sustituirlo al instante sin perder la ronda"
-              >
-                ⏭️ Falló / Saltar
-              </button>
-            </div>
             <iframe
               id="stage-tiktok-iframe"
               title="Reproductor de vídeo de TikTok"
@@ -257,14 +290,6 @@
               >
                 ↗ Escuchar sonido en TikTok
               </a>
-              <button
-                type="button"
-                id="stage-skip-broken-prompt"
-                class="btn btn-ghost btn-sm skip-broken-prompt-btn hidden"
-                title="Marcar sonido como no disponible y sustituirlo sin perder la ronda"
-              >
-                ⏭️ Falló / Saltar
-              </button>
             </div>
           </div>
 
@@ -280,6 +305,28 @@
             Puedes marcar <strong>uno o varios</strong> amigos desde tu móvil si crees que es un vídeo compartido.
           </p>
         </aside>
+      </div>
+
+      <!-- Botones fijos en la esquina inferior derecha durante la ronda -->
+      <div id="round-floating-actions" class="round-floating-actions hidden">
+        <a
+          id="stage-open-tiktok"
+          class="floating-action-btn floating-open-btn hidden"
+          href="#"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="Abrir en TikTok en una nueva pestaña si el embed falla"
+        >
+          ↗ Abrir en TikTok
+        </a>
+        <button
+          type="button"
+          id="stage-skip-broken-video"
+          class="floating-action-btn floating-skip-btn"
+          title="Marcar contenido como no disponible y sustituirlo al instante sin perder la ronda"
+        >
+          ⏭️ Falló / Saltar
+        </button>
       </div>
     </section>
 
@@ -338,17 +385,13 @@
         <h3 style="margin: 0; font-family: var(--font-display); font-size: 1.1rem;">Clasificación completa</h3>
         <div id="podium-full-ranking" class="results-list"></div>
 
-        <label class="toggle-item" style="margin-top: 6px;">
-          <span>Reiniciar puntuaciones a 0 para la nueva tanda</span>
-          <span class="switch">
-            <input type="checkbox" id="podium-reset-scores" />
-            <span class="switch-slider"></span>
-          </span>
-        </label>
+        <p style="font-size: 0.86rem; color: var(--text-muted); margin: 4px 0 0;">
+          Al pulsar <strong>Seguir jugando</strong> podrás editar jugadores, años, tiempo, rondas, modos y elegir si conservar o reiniciar los puntos sin repetir vídeos.
+        </p>
 
         <div class="podium-buttons">
           <button type="button" id="continue-batch-btn" class="btn btn-cyan btn-lg">
-            🔁 Seguir jugando (+10 rondas sin repetir)
+            🔁 Seguir jugando (configurar nueva tanda)
           </button>
           <button type="button" id="end-game-btn" class="btn btn-danger btn-lg">
             Terminar partida

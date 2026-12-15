@@ -25,18 +25,27 @@
     brokenSkipSentForId: null,
     consecutiveAutoSkips: 0,
     phase: "lobby",
+    batchNumber: 0,
+    isConfiguringNextBatch: false,
+    lastPodiumMsg: null,
     config: {
       activePlayers: [],
       roundsPerBatch: 10,
       roundDuration: 30,
+      includeLikedVideos: true,
+      includeSavedVideos: true,
       includeCollections: true,
       includeSounds: true,
       includeLocations: true,
       includeSuperFavorites: true,
       madrugadaOnly: false,
       yearFilter: "all",
+      mixLikedPct: 70,
+      mixSavedPct: 20,
+      mixSpecialPct: 10,
     },
     availablePoolCount: 0,
+    lastPoolBreakdown: null,
     playedCount: 0,
     connectedPlayers: [],
     currentRound: null,
@@ -64,7 +73,11 @@
     viewReveal: document.getElementById("view-reveal"),
     viewPodium: document.getElementById("view-podium"),
 
-    // Lobby
+    // Lobby / Config
+    nextBatchBanner: document.getElementById("next-batch-banner"),
+    nextBatchTitle: document.getElementById("next-batch-title"),
+    nextBatchSubtitle: document.getElementById("next-batch-subtitle"),
+    backToPodiumBtn: document.getElementById("back-to-podium-btn"),
     lobbyRoomCode: document.getElementById("lobby-room-code"),
     lobbyJoinUrl: document.getElementById("lobby-join-url"),
     copyInviteBtn: document.getElementById("copy-invite-btn"),
@@ -76,18 +89,28 @@
     roundsSegmented: document.getElementById("rounds-segmented"),
     durationSegmented: document.getElementById("duration-segmented"),
     yearFilterSelect: document.getElementById("year-filter-select"),
+    toggleLiked: document.getElementById("toggle-liked"),
+    toggleSaved: document.getElementById("toggle-saved"),
     toggleCollections: document.getElementById("toggle-collections"),
     toggleSounds: document.getElementById("toggle-sounds"),
     toggleLocations: document.getElementById("toggle-locations"),
     toggleSuperfavs: document.getElementById("toggle-superfavs"),
     toggleMadrugada: document.getElementById("toggle-madrugada"),
+    presetMixDefault: document.getElementById("preset-mix-default"),
     presetOnlyVideos: document.getElementById("preset-only-videos"),
+    mixLikedPct: document.getElementById("mix-liked-pct"),
+    mixSavedPct: document.getElementById("mix-saved-pct"),
+    mixSpecialPct: document.getElementById("mix-special-pct"),
     lobbyPoolCount: document.getElementById("lobby-pool-count"),
     poolStatVideos: document.getElementById("pool-stat-videos"),
+    poolStatLiked: document.getElementById("pool-stat-liked"),
+    poolStatSaved: document.getElementById("pool-stat-saved"),
     poolStatFolders: document.getElementById("pool-stat-folders"),
     poolStatSounds: document.getElementById("pool-stat-sounds"),
     poolStatLocations: document.getElementById("pool-stat-locations"),
     lobbyPoolWarning: document.getElementById("lobby-pool-warning"),
+    lobbyResetScoresRow: document.getElementById("lobby-reset-scores-row"),
+    lobbyResetScores: document.getElementById("lobby-reset-scores"),
     startGameBtn: document.getElementById("start-game-btn"),
 
     // Ronda
@@ -99,6 +122,7 @@
     roundVotesPill: document.getElementById("round-votes-pill"),
     skipRevealBtn: document.getElementById("skip-reveal-btn"),
     stageVideoContainer: document.getElementById("stage-video-container"),
+    roundFloatingActions: document.getElementById("round-floating-actions"),
     stageOpenTiktok: document.getElementById("stage-open-tiktok"),
     stageSkipBrokenVideo: document.getElementById("stage-skip-broken-video"),
     stageTiktokIframe: document.getElementById("stage-tiktok-iframe"),
@@ -108,7 +132,6 @@
     stagePromptText: document.getElementById("stage-prompt-text"),
     stageSoundBars: document.getElementById("stage-sound-bars"),
     stagePromptLink: document.getElementById("stage-prompt-link"),
-    stageSkipBrokenPrompt: document.getElementById("stage-skip-broken-prompt"),
     stageReplacedNotice: document.getElementById("stage-replaced-notice"),
     stageHintBanner: document.getElementById("stage-hint-banner"),
     stageCandidatesList: document.getElementById("stage-candidates-list"),
@@ -128,7 +151,6 @@
     podiumPedestals: document.getElementById("podium-pedestals"),
     podiumAwards: document.getElementById("podium-awards"),
     podiumFullRanking: document.getElementById("podium-full-ranking"),
-    podiumResetScores: document.getElementById("podium-reset-scores"),
     continueBatchBtn: document.getElementById("continue-batch-btn"),
     endGameBtn: document.getElementById("end-game-btn"),
 
@@ -329,6 +351,53 @@
       stopRoundTimer();
       stopIframePlayback();
       hideReplacedNotice();
+      els.roundFloatingActions.classList.add("hidden");
+    }
+    if (phase !== "lobby") {
+      state.isConfiguringNextBatch = false;
+      els.nextBatchBanner.classList.add("hidden");
+      els.lobbyResetScoresRow.classList.add("hidden");
+    }
+    updateStartButtonLabel();
+  }
+
+  function updateStartButtonLabel() {
+    if (state.isConfiguringNextBatch) {
+      const nextBatchNum = (state.batchNumber || 1) + 1;
+      const rounds = state.config.roundsPerBatch || 10;
+      els.startGameBtn.textContent = `🚀 Lanzar Tanda #${nextBatchNum} (+${rounds} rondas sin repetir)`;
+    } else {
+      els.startGameBtn.textContent = "🚀 Empezar partida";
+    }
+  }
+
+  function enterNextBatchConfigMode() {
+    state.isConfiguringNextBatch = true;
+    els.viewPodium.classList.add("hidden");
+    els.viewRound.classList.add("hidden");
+    els.viewReveal.classList.add("hidden");
+    els.viewLobby.classList.remove("hidden");
+    state.phase = "lobby";
+
+    const nextBatchNum = (state.batchNumber || 1) + 1;
+    els.nextBatchTitle.textContent = `🔁 Configurar Tanda #${nextBatchNum}`;
+    els.nextBatchSubtitle.textContent = `${state.playedCount || 0} ítems ya jugados en esta sesión (no se repetirán).`;
+    els.nextBatchBanner.classList.remove("hidden");
+    els.lobbyResetScoresRow.classList.remove("hidden");
+
+    applyConfigToControls(state.config);
+    updateStartButtonLabel();
+    // Pedir conteo actualizado al Worker descontando playedIds y brokenIds
+    sendConfigUpdate();
+  }
+
+  function exitNextBatchConfigMode(returnToPodium = false) {
+    state.isConfiguringNextBatch = false;
+    els.nextBatchBanner.classList.add("hidden");
+    els.lobbyResetScoresRow.classList.add("hidden");
+    updateStartButtonLabel();
+    if (returnToPodium && state.lastPodiumMsg) {
+      renderPodium(state.lastPodiumMsg);
     }
   }
 
@@ -447,6 +516,8 @@
     const breakdown = {
       total: 0,
       videos: 0,
+      likedVideos: 0,
+      savedVideos: 0,
       folders: 0,
       collections: 0,
       sounds: 0,
@@ -454,6 +525,8 @@
       videosRelaxed: 0,
     };
 
+    const allowLiked = state.config.includeLikedVideos !== false;
+    const allowSaved = state.config.includeSavedVideos !== false;
     const seen = new Set();
     const allLocalItems = [
       ...(state.dataset.items || []),
@@ -465,7 +538,28 @@
       const owners = (item.owners || []).filter((o) => activeSet.has(o));
       if (owners.length === 0) continue;
 
+      let hasLike = false;
+      let hasFav = false;
+      let matchesMadrugada = false;
+      let matchesYear = yearFilter === null;
+
+      for (const o of owners) {
+        const od = (item.ownerDetails && item.ownerDetails[o]) || {};
+        if (od.liked) hasLike = true;
+        if (od.saved) hasFav = true;
+        if (od.isMadrugada) matchesMadrugada = true;
+        const dates = od.dates || (od.earliestDate ? [od.earliestDate] : []);
+        for (const d of dates) {
+          if (yearFilter !== null && Number(d.slice(0, 4)) === yearFilter) matchesYear = true;
+        }
+      }
       if (item.type === "video") {
+        if (!hasLike && !hasFav && Array.isArray(item.sources)) {
+          hasLike = item.sources.includes("like");
+          hasFav = item.sources.includes("favorite");
+        }
+        const matchesSource = (allowLiked && hasLike) || (allowSaved && hasFav) || (!hasLike && !hasFav && (allowLiked || allowSaved));
+        if (!matchesSource) continue;
         breakdown.videosRelaxed++;
       }
 
@@ -473,17 +567,6 @@
       if (item.type === "sound" && !state.config.includeSounds) continue;
       if (item.type === "location" && !state.config.includeLocations) continue;
 
-      let matchesMadrugada = false;
-      let matchesYear = yearFilter === null;
-
-      for (const o of owners) {
-        const od = (item.ownerDetails && item.ownerDetails[o]) || {};
-        if (od.isMadrugada) matchesMadrugada = true;
-        const dates = od.dates || (od.earliestDate ? [od.earliestDate] : []);
-        for (const d of dates) {
-          if (yearFilter !== null && Number(d.slice(0, 4)) === yearFilter) matchesYear = true;
-        }
-      }
       if (!matchesMadrugada && Object.keys(item.ownerDetails || {}).length === 0 && item.isMadrugada) {
         matchesMadrugada = true;
       }
@@ -493,8 +576,11 @@
       if (state.config.madrugadaOnly && !matchesMadrugada) continue;
 
       breakdown.total++;
-      if (item.type === "video") breakdown.videos++;
-      else if (item.type === "collection") {
+      if (item.type === "video") {
+        breakdown.videos++;
+        if (hasLike) breakdown.likedVideos++;
+        if (hasFav) breakdown.savedVideos++;
+      } else if (item.type === "collection") {
         breakdown.folders++;
         breakdown.collections++;
       } else if (item.type === "sound") breakdown.sounds++;
@@ -509,6 +595,7 @@
 
   function updatePoolUI(count, breakdown = null) {
     state.availablePoolCount = count;
+    if (breakdown) state.lastPoolBreakdown = breakdown;
     const effectivePlayable = breakdown ? Math.max(count, breakdown.videosRelaxed || 0) : count;
 
     els.lobbyPoolCount.textContent = `${count} ítem${count === 1 ? "" : "s"}`;
@@ -516,14 +603,22 @@
 
     if (breakdown) {
       const videos = breakdown.videos ?? 0;
+      const liked = breakdown.likedVideos ?? 0;
+      const saved = breakdown.savedVideos ?? 0;
       const folders = breakdown.folders ?? breakdown.collections ?? 0;
       const sounds = breakdown.sounds ?? 0;
       const locations = breakdown.locations ?? 0;
       const relaxedVideos = breakdown.videosRelaxed ?? videos;
 
-      els.poolStatVideos.textContent = `🎬 Vídeos listos: ${videos}`;
+      els.poolStatVideos.textContent = `🎬 Vídeos: ${videos}`;
       els.poolStatVideos.classList.toggle("videos-ok", videos > 0);
       els.poolStatVideos.classList.toggle("videos-empty", videos === 0);
+
+      els.poolStatLiked.textContent = `❤️ Me gusta: ${liked}`;
+      els.poolStatLiked.classList.toggle("hidden", state.config.includeLikedVideos === false && liked === 0);
+
+      els.poolStatSaved.textContent = `🔖 Guardados: ${saved}`;
+      els.poolStatSaved.classList.toggle("hidden", state.config.includeSavedVideos === false && saved === 0);
 
       els.poolStatFolders.textContent = `📁 Carpetas: ${folders}`;
       els.poolStatFolders.classList.toggle("hidden", !state.config.includeCollections && folders === 0);
@@ -534,13 +629,14 @@
       els.poolStatLocations.textContent = `📍 Ubicaciones: ${locations}`;
       els.poolStatLocations.classList.toggle("hidden", !state.config.includeLocations && locations === 0);
 
-      if (videos === 0 && state.config.activePlayers.length > 0) {
+      const videosWanted = state.config.includeLikedVideos !== false || state.config.includeSavedVideos !== false;
+      if (videosWanted && videos === 0 && state.config.activePlayers.length > 0) {
         if (relaxedVideos > 0) {
           els.lobbyPoolWarning.textContent =
             `⚠️ 0 vídeos con estos filtros exactos. Al empezar se usarán automáticamente hasta ${relaxedVideos} vídeos de otros años/horarios para evitar una partida solo de carpetas.`;
         } else {
           els.lobbyPoolWarning.textContent =
-            "⚠️ 0 vídeos disponibles para los amigos seleccionados. Revisa el dataset (docs/data/game_data.json) o regenera con scripts/build_data.py.";
+            "⚠️ 0 vídeos disponibles para los amigos seleccionados. Revisa los filtros o regenera docs/data/game_data.json.";
         }
         els.lobbyPoolWarning.classList.remove("hidden");
       } else {
@@ -548,6 +644,8 @@
         els.lobbyPoolWarning.textContent = "";
       }
     }
+
+    updateStartButtonLabel();
 
     const canStart =
       state.ws &&
@@ -580,11 +678,18 @@
     });
 
     els.yearFilterSelect.value = state.config.yearFilter || "all";
+    els.toggleLiked.checked = state.config.includeLikedVideos !== false;
+    els.toggleSaved.checked = state.config.includeSavedVideos !== false;
     els.toggleCollections.checked = Boolean(state.config.includeCollections);
     els.toggleSounds.checked = Boolean(state.config.includeSounds);
     els.toggleLocations.checked = Boolean(state.config.includeLocations);
     els.toggleSuperfavs.checked = Boolean(state.config.includeSuperFavorites);
     els.toggleMadrugada.checked = Boolean(state.config.madrugadaOnly);
+
+    els.mixLikedPct.value = String(state.config.mixLikedPct ?? 70);
+    els.mixSavedPct.value = String(state.config.mixSavedPct ?? 20);
+    els.mixSpecialPct.value = String(state.config.mixSpecialPct ?? 10);
+    updateStartButtonLabel();
   }
 
   function sendWs(payload) {
@@ -752,6 +857,7 @@
           sessionStorage.setItem(SESSION_TOKEN_KEY, msg.hostToken);
         }
         updateRoomCodeUI(msg.roomCode || state.roomCode);
+        state.batchNumber = msg.batchNumber || 0;
         state.playedCount = msg.playedCount || 0;
         updatePlayedPill();
 
@@ -789,14 +895,19 @@
             leaderboard: msg.leaderboard || [],
           });
         } else if (msg.phase === "podium") {
-          renderPodium({
+          const podiumSnapshot = {
             batchNumber: msg.batchNumber || 1,
             leaderboard: msg.leaderboard || [],
             playedCount: msg.playedCount || 0,
             remainingPoolCount: msg.remainingPoolCount ?? 0,
             totalRoundsPlayed: msg.totalRoundsPlayed || 0,
             awards: msg.awards || {},
-          });
+          };
+          if (state.isConfiguringNextBatch) {
+            state.lastPodiumMsg = podiumSnapshot;
+          } else {
+            renderPodium(podiumSnapshot);
+          }
         } else {
           setPhaseView("lobby");
         }
@@ -958,16 +1069,20 @@
       els.stageHintBanner.textContent = "";
     }
 
-    // Mostrar reproductor embebido o tarjeta visual según tipo
+    // Mostrar reproductor embebido o tarjeta visual según tipo + barra fija inferior derecha
+    els.roundFloatingActions.classList.remove("hidden");
+    els.stageOpenTiktok.classList.add("hidden");
+
     if (round.type === "video" && round.videoId) {
       els.stagePromptCard.classList.add("hidden");
-      els.stageSkipBrokenPrompt.classList.add("hidden");
       els.stageVideoContainer.classList.remove("hidden");
       els.stageVideoContainer.classList.toggle("superfav", Boolean(round.isSuperFavorite));
 
       const embedSrc = round.embedUrl || `https://www.tiktok.com/embed/v2/${round.videoId}`;
       const shareUrl = round.url || `https://www.tiktokv.com/share/video/${round.videoId}/`;
       els.stageOpenTiktok.href = shareUrl;
+      els.stageOpenTiktok.textContent = "↗ Abrir en TikTok";
+      els.stageOpenTiktok.classList.remove("hidden");
       watchVideoEmbed(round);
       els.stageTiktokIframe.src = embedSrc;
     } else {
@@ -976,7 +1091,6 @@
       els.stagePromptCard.classList.remove("hidden");
       els.stageSoundBars.classList.add("hidden");
       els.stagePromptLink.classList.add("hidden");
-      els.stageSkipBrokenPrompt.classList.add("hidden");
 
       if (round.type === "collection") {
         els.stagePromptIcon.textContent = "📁";
@@ -991,10 +1105,12 @@
         els.stagePromptKicker.textContent = "¿Quién guardó este sonido?";
         els.stagePromptText.textContent = round.title || "Sonido de TikTok";
         els.stageSoundBars.classList.remove("hidden");
-        els.stageSkipBrokenPrompt.classList.remove("hidden");
         if (round.url) {
           els.stagePromptLink.href = round.url;
           els.stagePromptLink.classList.remove("hidden");
+          els.stageOpenTiktok.href = round.url;
+          els.stageOpenTiktok.textContent = "↗ Abrir en TikTok";
+          els.stageOpenTiktok.classList.remove("hidden");
         } else {
           // Sonido sin URL válida: sustituir automáticamente
           setTimeout(() => requestSkipBrokenItem(round.id, "sound_missing_url", true), 300);
@@ -1181,14 +1297,17 @@
 
   // ---------- Renderizado de Podio Final ----------
   function renderPodium(msg) {
+    state.lastPodiumMsg = msg;
+    state.batchNumber = msg.batchNumber || state.batchNumber || 1;
+    state.playedCount = msg.playedCount ?? state.playedCount;
+    updatePlayedPill();
     setPhaseView("podium");
 
     const leaderboard = msg.leaderboard || [];
     const remaining = msg.remainingPoolCount ?? 0;
-    const nextCount = Math.min(state.config.roundsPerBatch || 10, remaining);
 
-    els.podiumBatchBadge.textContent = `🏆 Fin de la tanda #${msg.batchNumber || 1}`;
-    els.podiumSessionMeta.textContent = `${msg.playedCount || 0} ítems jugados en esta sesión · Quedan ${remaining} sin repetir`;
+    els.podiumBatchBadge.textContent = `🏆 Fin de la tanda #${state.batchNumber}`;
+    els.podiumSessionMeta.textContent = `${state.playedCount || 0} ítems jugados en esta sesión · Quedan ${remaining} sin repetir con estos filtros`;
 
     // Pedestales orden visual: #2 (izq), #1 (centro), #3 (der)
     const top3 = [
@@ -1230,9 +1349,13 @@
 
     renderLeaderboard(els.podiumFullRanking, leaderboard);
 
-    if (nextCount > 0) {
+    const totalDatasetSize =
+      (state.dataset?.items?.length || 0) + (Array.isArray(state.dataset?.backupItems) ? state.dataset.backupItems.length : 0);
+    const hasAnyUnplayedInDataset = remaining > 0 || totalDatasetSize > (state.playedCount || 0);
+
+    if (hasAnyUnplayedInDataset) {
       els.continueBatchBtn.disabled = false;
-      els.continueBatchBtn.textContent = `🔁 Seguir jugando (+${nextCount} ronda${nextCount === 1 ? "" : "s"} sin repetir)`;
+      els.continueBatchBtn.textContent = "🔁 Seguir jugando (editar ajustes y añadir rondas)";
     } else {
       els.continueBatchBtn.disabled = true;
       els.continueBatchBtn.textContent = "✅ ¡Ya habéis jugado todos los ítems!";
@@ -1291,6 +1414,8 @@
     });
 
     const toggleMap = [
+      [els.toggleLiked, "includeLikedVideos"],
+      [els.toggleSaved, "includeSavedVideos"],
       [els.toggleCollections, "includeCollections"],
       [els.toggleSounds, "includeSounds"],
       [els.toggleLocations, "includeLocations"],
@@ -1305,20 +1430,66 @@
       });
     }
 
-    els.presetOnlyVideos.addEventListener("click", () => {
-      state.config.includeCollections = false;
-      state.config.includeSounds = false;
-      state.config.includeLocations = false;
+    const mixInputs = [
+      [els.mixLikedPct, "mixLikedPct"],
+      [els.mixSavedPct, "mixSavedPct"],
+      [els.mixSpecialPct, "mixSpecialPct"],
+    ];
+    for (const [inputEl, key] of mixInputs) {
+      inputEl.addEventListener("change", () => {
+        const v = Math.max(0, Math.min(100, Math.round(Number(inputEl.value) || 0)));
+        inputEl.value = String(v);
+        state.config[key] = v;
+        sendConfigUpdate();
+      });
+    }
+
+    els.presetMixDefault.addEventListener("click", () => {
+      state.config.includeLikedVideos = true;
+      state.config.includeSavedVideos = true;
+      state.config.includeCollections = true;
+      state.config.includeSounds = true;
+      state.config.includeLocations = true;
+      state.config.mixLikedPct = 70;
+      state.config.mixSavedPct = 20;
+      state.config.mixSpecialPct = 10;
       applyConfigToControls(state.config);
       recomputeLocalPoolPreview();
       sendConfigUpdate();
+    });
+
+    els.presetOnlyVideos.addEventListener("click", () => {
+      state.config.includeLikedVideos = true;
+      state.config.includeSavedVideos = true;
+      state.config.includeCollections = false;
+      state.config.includeSounds = false;
+      state.config.includeLocations = false;
+      state.config.mixLikedPct = 75;
+      state.config.mixSavedPct = 25;
+      state.config.mixSpecialPct = 0;
+      applyConfigToControls(state.config);
+      recomputeLocalPoolPreview();
+      sendConfigUpdate();
+    });
+
+    els.backToPodiumBtn.addEventListener("click", () => {
+      exitNextBatchConfigMode(true);
     });
 
     els.startGameBtn.addEventListener("click", () => {
       if (countOnlinePlayers(state.connectedPlayers) === 0) {
         cfg.showToast("Iniciando sin jugadores móviles conectados (modo prueba).", "info");
       }
-      sendWs({ type: "START_GAME" });
+      if (state.isConfiguringNextBatch) {
+        sendWs({
+          type: "NEXT_BATCH",
+          config: state.config,
+          resetScores: Boolean(els.lobbyResetScores.checked),
+          roundsPerBatch: state.config.roundsPerBatch,
+        });
+      } else {
+        sendWs({ type: "START_GAME" });
+      }
     });
 
     els.skipRevealBtn.addEventListener("click", () => {
@@ -1336,16 +1507,16 @@
       state.consecutiveAutoSkips = 0;
     });
 
-    // Botón rápido discreto "⏭️ Falló / Saltar" para vídeos y sonidos
+    // Botón fijo inferior derecho "⏭️ Falló / Saltar" para vídeos, sonidos o ítems rotos
     els.stageSkipBrokenVideo.addEventListener("click", () => {
       if (state.currentRound) {
-        requestSkipBrokenItem(state.currentRound.id, "manual_video_unavailable", false);
-      }
-    });
-
-    els.stageSkipBrokenPrompt.addEventListener("click", () => {
-      if (state.currentRound) {
-        requestSkipBrokenItem(state.currentRound.id, "manual_sound_unavailable", false);
+        const reason =
+          state.currentRound.type === "sound"
+            ? "manual_sound_unavailable"
+            : state.currentRound.type === "video"
+              ? "manual_video_unavailable"
+              : "manual_item_skip";
+        requestSkipBrokenItem(state.currentRound.id, reason, false);
       }
     });
 
@@ -1356,11 +1527,7 @@
     });
 
     els.continueBatchBtn.addEventListener("click", () => {
-      sendWs({
-        type: "NEXT_BATCH",
-        resetScores: Boolean(els.podiumResetScores.checked),
-        roundsPerBatch: state.config.roundsPerBatch,
-      });
+      enterNextBatchConfigMode();
     });
 
     els.endGameBtn.addEventListener("click", () => {
@@ -1371,6 +1538,10 @@
       sessionStorage.removeItem(SESSION_ROOM_KEY);
       sessionStorage.removeItem(SESSION_TOKEN_KEY);
       state.playedCount = 0;
+      state.batchNumber = 0;
+      state.isConfiguringNextBatch = false;
+      state.lastPodiumMsg = null;
+      els.lobbyResetScores.checked = false;
       updatePlayedPill();
       setPhaseView("lobby");
       createOrResumeRoom(true);
