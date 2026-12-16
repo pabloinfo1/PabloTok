@@ -23,6 +23,47 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Headers": "Content-Type, X-Host-Token",
 };
 
+const DEFAULT_PLAYER_EMOJI = "🎭";
+const PLAYER_EMOJIS = {
+  imane: "🇲🇦",
+  fabiola: "🍆",
+  adriana: "♐",
+  aura: "📐",
+  macia: "🍺",
+  nicola: "🌱",
+  sergio: "🥊",
+  pablo: "🐧",
+};
+
+function normalizePlayerKey(name) {
+  return String(name || "")
+    .trim()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
+function getPlayerEmoji(name) {
+  return PLAYER_EMOJIS[normalizePlayerKey(name)] || DEFAULT_PLAYER_EMOJI;
+}
+
+function formatPlayerWithEmoji(name) {
+  const clean = String(name || "").trim();
+  if (!clean) return DEFAULT_PLAYER_EMOJI;
+  return `${clean} ${getPlayerEmoji(clean)}`;
+}
+
+function formatSecondsEs(ms) {
+  return (Math.max(0, Number(ms) || 0) / 1000).toFixed(1).replace(".", ",");
+}
+
+function formatListWithAnd(labels) {
+  if (labels.length === 0) return "";
+  if (labels.length === 1) return labels[0];
+  if (labels.length === 2) return `${labels[0]} y ${labels[1]}`;
+  return `${labels.slice(0, -1).join(", ")} y ${labels[labels.length - 1]}`;
+}
+
 function jsonResponse(payload, status = 200) {
   return new Response(JSON.stringify(payload), {
     status,
@@ -233,6 +274,7 @@ function defaultRoomState(roomCode = "") {
     hintSent: false,
     currentVotes: {}, // playerId -> { selectedOwners, votedAt }
     lastReveal: null,
+    roundHistory: [], // Historial de rondas reveladas para calcular los 9 premios del podio
   };
 }
 
@@ -280,6 +322,9 @@ export class GameRoom extends DurableObject {
     }
     if (!Array.isArray(this.stateData.brokenIds)) {
       this.stateData.brokenIds = [];
+    }
+    if (!Array.isArray(this.stateData.roundHistory)) {
+      this.stateData.roundHistory = [];
     }
   }
 
@@ -380,34 +425,46 @@ export class GameRoom extends DurableObject {
   getPlayersList(excludeWs = null) {
     const connectedSet = this.getConnectedPlayerIds(excludeWs);
     return Object.values(this.stateData.players)
-      .map((p) => ({
-        id: p.id,
-        name: p.name,
-        score: p.score,
-        streak: p.streak,
-        maxStreak: p.maxStreak,
-        exactHits: p.exactHits,
-        colorIndex: p.colorIndex,
-        joinedAt: p.joinedAt || 0,
-        connected: connectedSet.has(p.id),
-      }))
+      .map((p) => {
+        const currentStreak = p.currentStreak ?? p.streak ?? 0;
+        const maxStreak = p.maxStreak ?? 0;
+        return {
+          id: p.id,
+          name: p.name,
+          emoji: getPlayerEmoji(p.name),
+          score: p.score,
+          currentStreak,
+          streak: currentStreak,
+          maxStreak,
+          exactHits: p.exactHits,
+          colorIndex: p.colorIndex,
+          joinedAt: p.joinedAt || 0,
+          connected: connectedSet.has(p.id),
+        };
+      })
       .sort((a, b) => a.joinedAt - b.joinedAt);
   }
 
   getLeaderboard() {
     const connectedSet = this.getConnectedPlayerIds();
     const list = Object.values(this.stateData.players)
-      .map((p) => ({
-        id: p.id,
-        name: p.name,
-        score: p.score,
-        streak: p.streak,
-        maxStreak: p.maxStreak,
-        exactHits: p.exactHits,
-        fastestCorrectMs: p.fastestCorrectMs,
-        colorIndex: p.colorIndex,
-        connected: connectedSet.has(p.id),
-      }))
+      .map((p) => {
+        const currentStreak = p.currentStreak ?? p.streak ?? 0;
+        const maxStreak = p.maxStreak ?? 0;
+        return {
+          id: p.id,
+          name: p.name,
+          emoji: getPlayerEmoji(p.name),
+          score: p.score,
+          currentStreak,
+          streak: currentStreak,
+          maxStreak,
+          exactHits: p.exactHits,
+          fastestCorrectMs: p.fastestCorrectMs,
+          colorIndex: p.colorIndex,
+          connected: connectedSet.has(p.id),
+        };
+      })
       .sort((a, b) => {
         if (b.score !== a.score) return b.score - a.score;
         if (b.exactHits !== a.exactHits) return b.exactHits - a.exactHits;
@@ -1248,34 +1305,547 @@ export class GameRoom extends DurableObject {
       snapshot.awards = this.computePodiumAwards();
     }
 
+    if (role === "player" && playerId && this.stateData.players[playerId]) {
+      const me = this.stateData.players[playerId];
+      snapshot.currentStreak = me.currentStreak ?? me.streak ?? 0;
+      snapshot.maxStreak = me.maxStreak ?? 0;
+    }
+
     return snapshot;
   }
 
+  /**
+   * Calcula los 9 premios / títulos absurdos del Podio Final a partir del historial
+   * real de la partida (omitiendo limpiamente los que no tengan datos válidos).
+   */
   computePodiumAwards() {
-    const players = Object.values(this.stateData.players);
-    if (players.length === 0) return {};
+    const playersList = Object.values(this.stateData.players || {});
+    const history = Array.isArray(this.stateData.roundHistory) ? this.stateData.roundHistory : [];
+    const activePlayers = Array.isArray(this.stateData.config.activePlayers)
+      ? this.stateData.config.activePlayers
+      : [];
+    const awards = [];
 
-    let bestStreakPlayer = null;
-    let fastestPlayer = null;
-    let mostExactPlayer = null;
+    // Mapa auxiliar de nombre normalizado -> playerId conectado/registrado (para casar premios en el móvil)
+    const playerIdByNormName = new Map();
+    for (const p of playersList) {
+      playerIdByNormName.set(normalizePlayerKey(p.name), p.id);
+    }
 
-    for (const p of players) {
-      if (p.maxStreak > 0 && (!bestStreakPlayer || p.maxStreak > bestStreakPlayer.value)) {
-        bestStreakPlayer = { name: p.name, value: p.maxStreak };
+    const resolveIdsForNames = (names) => {
+      const ids = [];
+      for (const n of names) {
+        const pid = playerIdByNormName.get(normalizePlayerKey(n));
+        if (pid && !ids.includes(pid)) ids.push(pid);
       }
-      if (p.fastestCorrectMs !== null && (!fastestPlayer || p.fastestCorrectMs < fastestPlayer.valueMs)) {
-        fastestPlayer = { name: p.name, valueMs: p.fastestCorrectMs };
+      return ids;
+    };
+
+    // -----------------------------------------------------------------------
+    // 1. 🦉 El Búho: Quien más ítems de madrugada (01:00-06:00) tenía en rondas jugadas
+    //    (o en el dataset activo si empataron a 0 en una tanda corta)
+    // -----------------------------------------------------------------------
+    {
+      const owlCounts = new Map();
+      for (const round of history) {
+        const owners = Array.isArray(round.owners) ? round.owners : [];
+        for (const owner of owners) {
+          const od = round.ownerMadrugada || {};
+          const isMad = od[owner] !== undefined ? Boolean(od[owner]) : Boolean(round.isMadrugada);
+          if (isMad) {
+            owlCounts.set(owner, (owlCounts.get(owner) || 0) + 1);
+          }
+        }
       }
-      if (p.exactHits > 0 && (!mostExactPlayer || p.exactHits > mostExactPlayer.value)) {
-        mostExactPlayer = { name: p.name, value: p.exactHits };
+
+      let fromDatasetFallback = false;
+      let maxOwl = 0;
+      for (const c of owlCounts.values()) {
+        if (c > maxOwl) maxOwl = c;
+      }
+
+      if (maxOwl === 0 && activePlayers.length > 0) {
+        const activeSet = new Set(activePlayers);
+        const allItems = [...(this.stateData.dataset || []), ...(this.stateData.backupPool || [])];
+        const seen = new Set();
+        for (const item of allItems) {
+          if (!item || !item.id || seen.has(item.id)) continue;
+          seen.add(item.id);
+          const owners = (Array.isArray(item.owners) ? item.owners : []).filter((o) => activeSet.has(o));
+          for (const owner of owners) {
+            const od = (item.ownerDetails && item.ownerDetails[owner]) || {};
+            const isMad = od.isMadrugada !== undefined ? Boolean(od.isMadrugada) : Boolean(item.isMadrugada);
+            if (isMad) {
+              owlCounts.set(owner, (owlCounts.get(owner) || 0) + 1);
+            }
+          }
+        }
+        for (const c of owlCounts.values()) {
+          if (c > maxOwl) maxOwl = c;
+        }
+        fromDatasetFallback = maxOwl > 0;
+      }
+
+      if (maxOwl > 0) {
+        const winners = [...owlCounts.entries()]
+          .filter(([, c]) => c === maxOwl)
+          .map(([name]) => name)
+          .slice(0, 2);
+        const winnerDisplay = formatListWithAnd(winners.map(formatPlayerWithEmoji));
+        const suffix = fromDatasetFallback ? " en su historial" : "";
+        const statText = `${maxOwl} TikTok${maxOwl === 1 ? "" : "s"} guardados de madrugada${suffix}`;
+        awards.push({
+          id: "el_buho",
+          icon: "🦉",
+          title: "El Búho",
+          winnerNames: winners,
+          winnerIds: resolveIdsForNames(winners),
+          winnerDisplay,
+          statText,
+          description: `${winnerDisplay} — ${statText}`,
+        });
       }
     }
 
-    return {
-      bestStreak: bestStreakPlayer,
-      fastest: fastestPlayer,
-      mostExact: mostExactPlayer,
-    };
+    // -----------------------------------------------------------------------
+    // 2. ⚡ Dedo más rápido: Tiempo medio más bajo al acertar
+    // -----------------------------------------------------------------------
+    {
+      const calcFastest = (allowPartial) => {
+        const stats = new Map();
+        for (const round of history) {
+          for (const v of round.votes || []) {
+            const ok = v.status === "exact" || (allowPartial && v.status === "partial");
+            if (!ok || v.responseTimeMs === null || v.responseTimeMs === undefined) continue;
+            const cur = stats.get(v.playerId) || { id: v.playerId, name: v.playerName, sumMs: 0, count: 0 };
+            cur.sumMs += v.responseTimeMs;
+            cur.count += 1;
+            stats.set(v.playerId, cur);
+          }
+        }
+        let best = null;
+        for (const entry of stats.values()) {
+          const avgMs = entry.sumMs / entry.count;
+          if (!best || avgMs < best.avgMs || (avgMs === best.avgMs && entry.count > best.count)) {
+            best = { ...entry, avgMs };
+          }
+        }
+        return best;
+      };
+
+      const bestFast = calcFastest(false) || calcFastest(true);
+      if (bestFast) {
+        const winnerDisplay = formatPlayerWithEmoji(bestFast.name);
+        const statText = `Media de ${formatSecondsEs(bestFast.avgMs)}s al acertar`;
+        awards.push({
+          id: "dedo_mas_rapido",
+          icon: "⚡",
+          title: "Dedo más rápido",
+          winnerNames: [bestFast.name],
+          winnerIds: [bestFast.id],
+          winnerDisplay,
+          statText,
+          description: `${winnerDisplay} — ${statText}`,
+        });
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. 🕵️ El Stalker: Mayor % de acierto sobre los ítems de OTRA persona concreta
+    //    (exigiendo >= 2 apariciones de esa persona objetivo si las hubo)
+    // -----------------------------------------------------------------------
+    {
+      const pairStats = new Map(); // `${voterId}||${targetOwner}` -> { voterId, voterName, targetOwner, hits, total }
+      for (const round of history) {
+        const owners = Array.isArray(round.owners) ? round.owners : [];
+        for (const targetOwner of owners) {
+          const targetNorm = normalizePlayerKey(targetOwner);
+          for (const v of round.votes || []) {
+            if (normalizePlayerKey(v.playerName) === targetNorm) continue; // Solo otra persona
+            const key = `${v.playerId}||${targetOwner}`;
+            const cur = pairStats.get(key) || {
+              voterId: v.playerId,
+              voterName: v.playerName,
+              targetOwner,
+              hits: 0,
+              total: 0,
+            };
+            cur.total += 1;
+            if (Array.isArray(v.correctPicks) && v.correctPicks.includes(targetOwner)) {
+              cur.hits += 1;
+            }
+            pairStats.set(key, cur);
+          }
+        }
+      }
+
+      const allPairs = [...pairStats.values()].filter((e) => e.hits > 0);
+      const twoPlus = allPairs.filter((e) => e.total >= 2);
+      const pool = twoPlus.length > 0 ? twoPlus : allPairs;
+
+      let bestStalker = null;
+      for (const entry of pool) {
+        const rate = entry.hits / entry.total;
+        if (
+          !bestStalker ||
+          rate > bestStalker.rate ||
+          (rate === bestStalker.rate && entry.hits > bestStalker.hits) ||
+          (rate === bestStalker.rate && entry.hits === bestStalker.hits && entry.total > bestStalker.total)
+        ) {
+          bestStalker = { ...entry, rate };
+        }
+      }
+
+      if (bestStalker) {
+        const pct = Math.round(bestStalker.rate * 100);
+        const voterDisplay = formatPlayerWithEmoji(bestStalker.voterName);
+        const targetDisplay = formatPlayerWithEmoji(bestStalker.targetOwner);
+        const statText = `Acertó el ${pct}% de los vídeos de ${targetDisplay}`;
+        awards.push({
+          id: "el_stalker",
+          icon: "🕵️",
+          title: "El Stalker",
+          winnerNames: [bestStalker.voterName],
+          winnerIds: [bestStalker.voterId],
+          winnerDisplay: voterDisplay,
+          statText,
+          description: `${voterDisplay} acertó el ${pct}% de los vídeos de ${targetDisplay}`,
+        });
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. 💀 El Incomprendido: Persona cuyos ítems tuvieron menor tasa de acierto global
+    // -----------------------------------------------------------------------
+    {
+      const ownerStats = new Map(); // owner -> { owner, hits, total, rounds }
+      for (const round of history) {
+        const votes = Array.isArray(round.votes) ? round.votes : [];
+        if (votes.length === 0) continue;
+        for (const owner of round.owners || []) {
+          const cur = ownerStats.get(owner) || { owner, hits: 0, total: 0, rounds: 0 };
+          cur.rounds += 1;
+          for (const v of votes) {
+            cur.total += 1;
+            if (Array.isArray(v.correctPicks) && v.correctPicks.includes(owner)) {
+              cur.hits += 1;
+            }
+          }
+          ownerStats.set(owner, cur);
+        }
+      }
+
+      const candidates = [...ownerStats.values()].filter((e) => e.total > 0 && e.hits < e.total);
+      const twoPlusRounds = candidates.filter((e) => e.rounds >= 2);
+      const pool = twoPlusRounds.length > 0 ? twoPlusRounds : candidates;
+
+      let worstOwner = null;
+      for (const entry of pool) {
+        const rate = entry.hits / entry.total;
+        if (
+          !worstOwner ||
+          rate < worstOwner.rate ||
+          (rate === worstOwner.rate && entry.total > worstOwner.total)
+        ) {
+          worstOwner = { ...entry, rate };
+        }
+      }
+
+      if (worstOwner) {
+        const pct = Math.round(worstOwner.rate * 100);
+        const ownerDisplay = formatPlayerWithEmoji(worstOwner.owner);
+        const statText = `Solo acertaron el ${pct}% de sus TikToks`;
+        awards.push({
+          id: "el_incomprendido",
+          icon: "💀",
+          title: "El Incomprendido",
+          winnerNames: [worstOwner.owner],
+          winnerIds: resolveIdsForNames([worstOwner.owner]),
+          winnerDisplay: ownerDisplay,
+          statText,
+          description: `${ownerDisplay} — ${statText}`,
+        });
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. 🪞 El Narcisista: Más veces se votó a sí mismo cuando el ítem NO era suyo
+    // -----------------------------------------------------------------------
+    {
+      const selfWrong = new Map();
+      for (const round of history) {
+        const ownerNorms = new Set((round.owners || []).map(normalizePlayerKey));
+        for (const v of round.votes || []) {
+          const myNorm = normalizePlayerKey(v.playerName);
+          if (ownerNorms.has(myNorm)) continue; // Sí era suyo
+          const pickedSelf = (v.selectedOwners || []).some((s) => normalizePlayerKey(s) === myNorm);
+          if (pickedSelf) {
+            const cur = selfWrong.get(v.playerId) || { id: v.playerId, name: v.playerName, count: 0 };
+            cur.count += 1;
+            selfWrong.set(v.playerId, cur);
+          }
+        }
+      }
+
+      let bestNarc = null;
+      for (const entry of selfWrong.values()) {
+        if (!bestNarc || entry.count > bestNarc.count) {
+          bestNarc = entry;
+        }
+      }
+
+      if (bestNarc && bestNarc.count > 0) {
+        const winnerDisplay = formatPlayerWithEmoji(bestNarc.name);
+        const statText = `Se votó a sí mismo/a ${bestNarc.count} ${bestNarc.count === 1 ? "vez" : "veces"} sin ser suyo`;
+        awards.push({
+          id: "el_narcisista",
+          icon: "🪞",
+          title: "El Narcisista",
+          winnerNames: [bestNarc.name],
+          winnerIds: [bestNarc.id],
+          winnerDisplay,
+          statText,
+          description: `${winnerDisplay} — ${statText}`,
+        });
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. 🐢 El Reflexivo: Tiempo medio más lento (o quien más veces agotó el tiempo)
+    // -----------------------------------------------------------------------
+    {
+      const paceStats = new Map();
+      for (const round of history) {
+        for (const v of round.votes || []) {
+          const cur = paceStats.get(v.playerId) || {
+            id: v.playerId,
+            name: v.playerName,
+            sumMs: 0,
+            votedCount: 0,
+            missedCount: 0,
+          };
+          if (v.voted && v.responseTimeMs !== null && v.responseTimeMs !== undefined) {
+            cur.sumMs += v.responseTimeMs;
+            cur.votedCount += 1;
+          } else {
+            cur.missedCount += 1;
+          }
+          paceStats.set(v.playerId, cur);
+        }
+      }
+
+      let slowest = null;
+      let mostTimeouts = null;
+      for (const entry of paceStats.values()) {
+        if (entry.votedCount > 0) {
+          const avgMs = entry.sumMs / entry.votedCount;
+          if (!slowest || avgMs > slowest.avgMs) {
+            slowest = { ...entry, avgMs };
+          }
+        }
+        if (entry.missedCount > 0) {
+          if (!mostTimeouts || entry.missedCount > mostTimeouts.missedCount) {
+            mostTimeouts = entry;
+          }
+        }
+      }
+
+      // Si hay alguien que agotó tiempo repetidamente (>=2 y más de la mitad) o no llegó a votar nunca, destacarlo
+      if (mostTimeouts && (!slowest || (mostTimeouts.missedCount >= 2 && mostTimeouts.votedCount === 0))) {
+        const winnerDisplay = formatPlayerWithEmoji(mostTimeouts.name);
+        const statText = `Agotó el tiempo ${mostTimeouts.missedCount} ${mostTimeouts.missedCount === 1 ? "vez" : "veces"} sin votar`;
+        awards.push({
+          id: "el_reflexivo",
+          icon: "🐢",
+          title: "El Reflexivo",
+          winnerNames: [mostTimeouts.name],
+          winnerIds: [mostTimeouts.id],
+          winnerDisplay,
+          statText,
+          description: `${winnerDisplay} — ${statText}`,
+        });
+      } else if (slowest) {
+        const winnerDisplay = formatPlayerWithEmoji(slowest.name);
+        const statText = `Media de ${formatSecondsEs(slowest.avgMs)}s por voto`;
+        awards.push({
+          id: "el_reflexivo",
+          icon: "🐢",
+          title: "El Reflexivo",
+          winnerNames: [slowest.name],
+          winnerIds: [slowest.id],
+          winnerDisplay,
+          statText,
+          description: `${winnerDisplay} — ${statText}`,
+        });
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. 🎰 El Francotirador: Entre quienes menos aciertos/votos totales tuvieron,
+    //    quien clavó en solitario (o con muy pocos) el ítem más difícil de la partida
+    // -----------------------------------------------------------------------
+    {
+      const totalHitsByPlayer = new Map();
+      const totalVotesByPlayer = new Map();
+      for (const round of history) {
+        for (const v of round.votes || []) {
+          if (v.voted) totalVotesByPlayer.set(v.playerId, (totalVotesByPlayer.get(v.playerId) || 0) + 1);
+          if (v.status === "exact") totalHitsByPlayer.set(v.playerId, (totalHitsByPlayer.get(v.playerId) || 0) + 1);
+        }
+      }
+
+      const hardRounds = [];
+      for (const round of history) {
+        const votes = Array.isArray(round.votes) ? round.votes : [];
+        if (votes.length < 2) continue;
+        const exactVoters = votes.filter((v) => v.status === "exact");
+        if (exactVoters.length === 0 || exactVoters.length >= votes.length) continue;
+        const hitRate = exactVoters.length / votes.length;
+        if (hitRate <= 0.5 || exactVoters.length === 1) {
+          hardRounds.push({ hitRate, exactVoters, totalVoters: votes.length });
+        }
+      }
+
+      if (hardRounds.length > 0) {
+        hardRounds.sort((a, b) => a.hitRate - b.hitRate || a.exactVoters.length - b.exactVoters.length);
+        const minRate = hardRounds[0].hitRate;
+        const hardestGroup = hardRounds.filter((r) => Math.abs(r.hitRate - minRate) < 1e-6);
+
+        let bestSniper = null;
+        for (const hr of hardestGroup) {
+          for (const v of hr.exactVoters) {
+            const pHits = totalHitsByPlayer.get(v.playerId) || 1;
+            const pVotes = totalVotesByPlayer.get(v.playerId) || 1;
+            if (
+              !bestSniper ||
+              pHits < bestSniper.pHits ||
+              (pHits === bestSniper.pHits && pVotes < bestSniper.pVotes)
+            ) {
+              bestSniper = {
+                id: v.playerId,
+                name: v.playerName,
+                hitRate: hr.hitRate,
+                solo: hr.exactVoters.length === 1,
+                pHits,
+                pVotes,
+              };
+            }
+          }
+        }
+
+        if (bestSniper) {
+          const pct = Math.max(1, Math.round(bestSniper.hitRate * 100));
+          const winnerDisplay = formatPlayerWithEmoji(bestSniper.name);
+          const statText = bestSniper.solo
+            ? `Clavó en solitario el vídeo más difícil (solo acertó el ${pct}%)`
+            : `Clavó el vídeo más difícil (solo acertó el ${pct}%)`;
+          awards.push({
+            id: "el_francotirador",
+            icon: "🎰",
+            title: "El Francotirador",
+            winnerNames: [bestSniper.name],
+            winnerIds: [bestSniper.id],
+            winnerDisplay,
+            statText,
+            description: `${winnerDisplay} — ${statText}`,
+          });
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. 🔥 El Imparable: Racha máxima (maxStreak >= 2) de aciertos al 100% seguidos
+    // -----------------------------------------------------------------------
+    {
+      let bestStreakVal = 0;
+      for (const p of playersList) {
+        const ms = p.maxStreak || 0;
+        if (ms > bestStreakVal) bestStreakVal = ms;
+      }
+      if (bestStreakVal >= 2) {
+        const winners = playersList.filter((p) => (p.maxStreak || 0) === bestStreakVal).slice(0, 2);
+        const winnerNames = winners.map((p) => p.name);
+        const winnerIds = winners.map((p) => p.id);
+        const winnerDisplay = formatListWithAnd(winnerNames.map(formatPlayerWithEmoji));
+        const statText = `${bestStreakVal} aciertos seguidos`;
+        awards.push({
+          id: "el_imparable",
+          icon: "🔥",
+          title: "El Imparable",
+          winnerNames,
+          winnerIds,
+          winnerDisplay,
+          statText,
+          description: `${winnerDisplay} — ${statText}`,
+        });
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 9. 👯 Almas Gemelas: Pareja que más veces coincidió exactamente en el mismo voto
+    // -----------------------------------------------------------------------
+    {
+      const pairMatches = new Map();
+      const totalRoundsCount = history.length;
+
+      for (const round of history) {
+        const votedList = (round.votes || []).filter((v) => v.voted && Array.isArray(v.selectedOwners) && v.selectedOwners.length > 0);
+        for (let i = 0; i < votedList.length; i++) {
+          for (let j = i + 1; j < votedList.length; j++) {
+            const a = votedList[i];
+            const b = votedList[j];
+            const [first, second] = a.playerId < b.playerId ? [a, b] : [b, a];
+            const pairKey = `${first.playerId}||${second.playerId}`;
+            const cur = pairMatches.get(pairKey) || {
+              idA: first.playerId,
+              nameA: first.playerName,
+              idB: second.playerId,
+              nameB: second.playerName,
+              matches: 0,
+              commonRounds: 0,
+            };
+            cur.commonRounds += 1;
+
+            const sigA = [...first.selectedOwners].map(normalizePlayerKey).sort().join("|");
+            const sigB = [...second.selectedOwners].map(normalizePlayerKey).sort().join("|");
+            if (sigA && sigA === sigB) {
+              cur.matches += 1;
+            }
+            pairMatches.set(pairKey, cur);
+          }
+        }
+      }
+
+      let bestPair = null;
+      for (const entry of pairMatches.values()) {
+        if (entry.matches <= 0) continue;
+        const ratio = entry.commonRounds > 0 ? entry.matches / entry.commonRounds : 0;
+        if (
+          !bestPair ||
+          entry.matches > bestPair.matches ||
+          (entry.matches === bestPair.matches && ratio > bestPair.ratio)
+        ) {
+          bestPair = { ...entry, ratio };
+        }
+      }
+
+      if (bestPair && bestPair.matches > 0) {
+        const winnerDisplay = `${formatPlayerWithEmoji(bestPair.nameA)} y ${formatPlayerWithEmoji(bestPair.nameB)}`;
+        const statText = `Coincidieron en ${bestPair.matches} de ${totalRoundsCount} rondas`;
+        awards.push({
+          id: "almas_gemelas",
+          icon: "👯",
+          title: "Almas Gemelas",
+          winnerNames: [bestPair.nameA, bestPair.nameB],
+          winnerIds: [bestPair.idA, bestPair.idB],
+          winnerDisplay,
+          statText,
+          description: `${winnerDisplay} — ${statText}`,
+        });
+      }
+    }
+
+    return awards;
   }
 
   async startRound(roundIndex) {
@@ -1335,6 +1905,8 @@ export class GameRoom extends DurableObject {
     const results = [];
     const byPlayer = {};
 
+    const historyVotes = [];
+
     for (const player of Object.values(this.stateData.players)) {
       const vote = this.stateData.currentVotes[player.id];
       const scored = scoreVote({
@@ -1346,32 +1918,69 @@ export class GameRoom extends DurableObject {
         endsAt: this.stateData.roundEndsAt,
       });
 
+      // IMPORTANTE: La racha es únicamente visual (sin multiplicador ni bonus de puntos).
+      // Solo cuenta rondas acertadas al 100% (`exact`); parcial, fallo o sin voto reinicia a 0.
       player.score += scored.pointsEarned;
-      if (scored.pointsEarned > 0) {
-        player.streak += 1;
-        if (player.streak > player.maxStreak) player.maxStreak = player.streak;
-        if (scored.status === "exact") {
-          player.exactHits += 1;
-          if (
-            scored.responseTimeMs !== null &&
-            (player.fastestCorrectMs === null || scored.responseTimeMs < player.fastestCorrectMs)
-          ) {
-            player.fastestCorrectMs = scored.responseTimeMs;
-          }
+      if (scored.status === "exact") {
+        player.currentStreak = (player.currentStreak ?? player.streak ?? 0) + 1;
+        player.streak = player.currentStreak;
+        if (player.currentStreak > (player.maxStreak || 0)) {
+          player.maxStreak = player.currentStreak;
+        }
+        player.exactHits += 1;
+        if (
+          scored.responseTimeMs !== null &&
+          (player.fastestCorrectMs === null || scored.responseTimeMs < player.fastestCorrectMs)
+        ) {
+          player.fastestCorrectMs = scored.responseTimeMs;
         }
       } else {
+        player.currentStreak = 0;
         player.streak = 0;
       }
+
+      historyVotes.push({
+        playerId: player.id,
+        playerName: player.name,
+        selectedOwners: [...scored.selectedOwners],
+        status: scored.status,
+        correctPicks: [...scored.correctPicks],
+        wrongPicks: [...scored.wrongPicks],
+        responseTimeMs: scored.responseTimeMs,
+        voted: scored.selectedOwners.length > 0,
+      });
 
       results.push({
         playerId: player.id,
         name: player.name,
+        emoji: getPlayerEmoji(player.name),
         colorIndex: player.colorIndex,
         ...scored,
         totalScore: player.score,
-        streak: player.streak,
+        currentStreak: player.currentStreak,
+        streak: player.currentStreak,
+        maxStreak: player.maxStreak || 0,
       });
     }
+
+    // Registrar ronda en el historial para los 9 premios del Podio Final
+    const ownerMadrugada = {};
+    for (const owner of round.owners || []) {
+      const od = (round.ownerDetails && round.ownerDetails[owner]) || {};
+      ownerMadrugada[owner] = od.isMadrugada !== undefined ? Boolean(od.isMadrugada) : Boolean(round.isMadrugada);
+    }
+    if (!Array.isArray(this.stateData.roundHistory)) {
+      this.stateData.roundHistory = [];
+    }
+    this.stateData.roundHistory.push({
+      roundId: round.id,
+      type: round.type,
+      owners: [...(round.owners || [])],
+      ownerMadrugada,
+      isMadrugada: Boolean(round.isMadrugada),
+      votes: historyVotes,
+      roundDurationMs: Math.max(1000, this.stateData.roundEndsAt - this.stateData.roundStartedAt),
+    });
 
     const leaderboard = this.getLeaderboard();
     const rankMap = new Map(leaderboard.map((entry) => [entry.id, entry.rank]));
@@ -1669,11 +2278,17 @@ export class GameRoom extends DurableObject {
         if (data.resetScores) {
           for (const p of Object.values(this.stateData.players)) {
             p.score = 0;
+            p.currentStreak = 0;
             p.streak = 0;
             p.maxStreak = 0;
             p.exactHits = 0;
             p.fastestCorrectMs = null;
           }
+          this.stateData.roundHistory = [];
+          this.broadcastToAll({
+            type: "PLAYERS_UPDATED",
+            connectedPlayers: this.getPlayersList(),
+          });
         }
         const batch = this.selectSmartBatch(this.stateData.config.roundsPerBatch);
         if (batch.length === 0) {
@@ -2023,6 +2638,7 @@ export class GameRoom extends DurableObject {
           id: playerId,
           name,
           score: 0,
+          currentStreak: 0,
           streak: 0,
           maxStreak: 0,
           exactHits: 0,

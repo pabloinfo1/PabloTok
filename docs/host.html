@@ -48,12 +48,20 @@
       <!-- Izquierda: Código gigante + Jugadores conectados -->
       <div class="card room-hero-card">
         <div class="room-code-box">
-          <div class="room-code-label">Código de sala · Únete desde tu móvil</div>
-          <div id="lobby-room-code" class="room-code-value">----</div>
-          <div class="room-join-url">
-            <span>Entra en</span>
-            <code id="lobby-join-url">cargando…</code>
-            <button type="button" id="copy-invite-btn" class="btn btn-ghost btn-sm">📋 Copiar enlace</button>
+          <div class="room-code-layout">
+            <div class="room-code-info">
+              <div class="room-code-label">Código de sala · Únete desde tu móvil</div>
+              <div id="lobby-room-code" class="room-code-value">----</div>
+              <div class="room-join-url">
+                <span>Entra en</span>
+                <code id="lobby-join-url">cargando…</code>
+                <button type="button" id="copy-invite-btn" class="btn btn-ghost btn-sm">📋 Copiar enlace</button>
+              </div>
+            </div>
+            <div class="qr-card" id="lobby-qr-card">
+              <div id="lobby-qr-code" class="qr-code-slot" role="img" aria-label="Código QR para unirse a la sala"></div>
+              <div class="qr-caption">📱 Escanea con la cámara para entrar directo</div>
+            </div>
           </div>
         </div>
 
@@ -380,7 +388,13 @@
 
       <div id="podium-pedestals" class="podium-pedestals"></div>
 
-      <div id="podium-awards" class="awards-row"></div>
+      <div id="podium-awards-section" class="podium-awards-section hidden">
+        <div class="podium-awards-header">
+          <span class="badge badge-pink">🏅 Premios de la partida</span>
+          <h2 class="podium-awards-heading">Títulos especiales</h2>
+        </div>
+        <div id="podium-awards" class="awards-grid"></div>
+      </div>
 
       <div class="card podium-actions-card">
         <h3 style="margin: 0; font-family: var(--font-display); font-size: 1.1rem;">Clasificación completa</h3>
@@ -417,6 +431,7 @@
     </div>
   </div>
 
+  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
   <script src="./js/config.js"></script>
   <script src="./js/host.js"></script>
 </body>

@@ -23,9 +23,13 @@
     selectedOwners: new Set(),
     voteLocked: false,
     score: 0,
+    currentStreak: 0,
+    maxStreak: 0,
   };
 
   const els = {
+    nameBadge: document.getElementById("player-name-badge"),
+    streakBadge: document.getElementById("player-streak-badge"),
     roomBadge: document.getElementById("player-room-badge"),
     scoreBadge: document.getElementById("player-score-badge"),
     reconnectBanner: document.getElementById("player-reconnect-banner"),
@@ -72,6 +76,7 @@
     feedbackTitle: document.getElementById("p-feedback-title"),
     feedbackPoints: document.getElementById("p-feedback-points"),
     feedbackBreakdown: document.getElementById("p-feedback-breakdown"),
+    feedbackStreak: document.getElementById("p-feedback-streak"),
     feedbackOwners: document.getElementById("p-feedback-owners"),
     feedbackRank: document.getElementById("p-feedback-rank"),
     feedbackTotal: document.getElementById("p-feedback-total"),
@@ -80,6 +85,7 @@
     podiumMedal: document.getElementById("p-podium-medal"),
     podiumTitle: document.getElementById("p-podium-title"),
     podiumScore: document.getElementById("p-podium-score"),
+    podiumAwards: document.getElementById("p-podium-awards"),
     podiumSubtitle: document.getElementById("p-podium-subtitle"),
     podiumHomeBtn: document.getElementById("p-podium-home-btn"),
   };
@@ -146,6 +152,12 @@
 
   function updateHeaderBadges() {
     const inRoom = Boolean(state.roomCode && state.phase !== "join");
+    els.nameBadge.textContent = state.playerName ? cfg.formatPlayerName(state.playerName) : "";
+    els.nameBadge.classList.toggle("hidden", !inRoom || !state.playerName);
+    const showStreak = inRoom && state.currentStreak >= 2;
+    els.streakBadge.textContent = `🔥 ${state.currentStreak}`;
+    els.streakBadge.title = `Racha visual de ${state.currentStreak} aciertos seguidos`;
+    els.streakBadge.classList.toggle("hidden", !showStreak);
     els.roomBadge.textContent = state.roomCode || "----";
     els.roomBadge.classList.toggle("hidden", !inRoom);
     els.scoreBadge.textContent = `${cfg.formatNumber(state.score)} pts`;
@@ -283,11 +295,17 @@
         if (msg.roomCode) state.roomCode = msg.roomCode;
         saveSession();
 
-        // Sincronizar puntuación propia desde el leaderboard
+        // Sincronizar puntuación y racha propia desde el leaderboard / snapshot
         const me = (msg.leaderboard || []).find((p) => p.id === state.playerId);
-        if (me) state.score = me.score;
+        if (me) {
+          state.score = me.score;
+          state.currentStreak = Number(me.currentStreak ?? me.streak ?? 0);
+          state.maxStreak = Number(me.maxStreak ?? 0);
+        }
+        if (typeof msg.currentStreak === "number") state.currentStreak = msg.currentStreak;
+        if (typeof msg.maxStreak === "number") state.maxStreak = msg.maxStreak;
 
-        els.lobbyGreeting.textContent = `¡Hola, ${state.playerName}!`;
+        els.lobbyGreeting.textContent = `¡Hola, ${cfg.formatPlayerName(state.playerName)}!`;
         renderLobbyPlayers(msg.connectedPlayers || []);
 
         if (msg.phase === "round" && msg.round) {
@@ -311,7 +329,15 @@
       }
 
       case "PLAYERS_UPDATED": {
-        renderLobbyPlayers(msg.connectedPlayers || []);
+        const players = msg.connectedPlayers || [];
+        const me = players.find((p) => p.id === state.playerId);
+        if (me) {
+          if (typeof me.score === "number") state.score = me.score;
+          if (typeof me.currentStreak === "number") state.currentStreak = me.currentStreak;
+          if (typeof me.maxStreak === "number") state.maxStreak = me.maxStreak;
+          updateHeaderBadges();
+        }
+        renderLobbyPlayers(players);
         return;
       }
 
@@ -376,6 +402,8 @@
       case "GAME_ENDED": {
         clearSession();
         state.manualClose = true;
+        state.currentStreak = 0;
+        state.maxStreak = 0;
         try {
           state.ws?.close();
         } catch {
@@ -385,8 +413,11 @@
         els.podiumMedal.textContent = "👋";
         els.podiumTitle.textContent = "Partida finalizada";
         els.podiumScore.textContent = `${cfg.formatNumber(state.score)} pts`;
+        els.podiumAwards.innerHTML = "";
+        els.podiumAwards.classList.add("hidden");
         els.podiumSubtitle.textContent = msg.reason || "El anfitrión ha cerrado la sala.";
         els.podiumHomeBtn.classList.remove("hidden");
+        updateHeaderBadges();
         return;
       }
 
@@ -406,7 +437,7 @@
         return `
           <div class="player-chip" style="${isMe ? `border-color:${color}` : ""}">
             <span class="player-avatar" style="background:${color}">${cfg.escapeHtml(cfg.getInitials(p.name))}</span>
-            <span>${cfg.escapeHtml(p.name)}${isMe ? " (tú)" : ""}</span>
+            <span>${cfg.escapeHtml(cfg.formatPlayerName(p.name))}${isMe ? " (tú)" : ""}</span>
           </div>
         `;
       })
@@ -462,7 +493,7 @@
           >
             <span class="opt-check">✓</span>
             <span class="opt-avatar" style="background:${color}">${cfg.escapeHtml(cfg.getInitials(friend))}</span>
-            <span>${cfg.escapeHtml(friend)}</span>
+            <span>${cfg.escapeHtml(cfg.formatPlayerName(friend))}</span>
           </button>
         `;
       })
@@ -557,18 +588,19 @@
     if (req === 1) {
       els.confirmVoteBtn.textContent = "Confirmar voto";
       els.selectionSummary.textContent =
-        count === 0 ? "Elige 1 persona para votar" : `Seleccionado: ${selected[0]}`;
+        count === 0 ? "Elige 1 persona para votar" : `Seleccionado: ${cfg.formatPlayerName(selected[0])}`;
     } else {
       const missing = Math.max(0, req - count);
+      const formattedSelected = selected.map((name) => cfg.formatPlayerName(name)).join(", ");
       if (missing > 0) {
         els.confirmVoteBtn.textContent = `Elige ${missing} más`;
         els.selectionSummary.textContent =
           count === 0
             ? `Seleccionados: 0 / ${req}`
-            : `Seleccionados (${count}/${req}): ${selected.join(", ")}`;
+            : `Seleccionados (${count}/${req}): ${formattedSelected}`;
       } else {
         els.confirmVoteBtn.textContent = `Confirmar voto (${req}/${req})`;
-        els.selectionSummary.textContent = `Listo: ${selected.join(", ")}`;
+        els.selectionSummary.textContent = `Listo: ${formattedSelected}`;
       }
     }
   }
@@ -582,7 +614,7 @@
         const color = cfg.getColorForName(name);
         return `
           <span class="badge" style="border-color:${color};padding:8px 14px;font-size:0.95rem;">
-            ${cfg.escapeHtml(name)}
+            ${cfg.escapeHtml(cfg.formatPlayerName(name))}
           </span>
         `;
       })
@@ -621,15 +653,24 @@
       totalScore: state.score,
       rank: "-",
       totalPlayers: (msg.leaderboard || []).length,
+      currentStreak: 0,
+      maxStreak: state.maxStreak,
       streak: 0,
     };
 
     state.score = p.totalScore ?? state.score;
+    const curStreak = Number(p.currentStreak ?? p.streak ?? 0);
+    state.currentStreak = curStreak;
+    if (typeof p.maxStreak === "number") {
+      state.maxStreak = p.maxStreak;
+    } else if (curStreak > state.maxStreak) {
+      state.maxStreak = curStreak;
+    }
 
     els.feedbackBanner.className = `feedback-banner ${p.status}`;
     if (p.status === "exact") {
       els.feedbackEmoji.textContent = p.multiplier > 1 ? "🌟" : "🎯";
-      els.feedbackTitle.textContent = p.streak >= 3 ? `¡CLAVADO! Racha 🔥 x${p.streak}` : "¡CLAVADO!";
+      els.feedbackTitle.textContent = "¡CLAVADO!";
       els.feedbackPoints.textContent = `+${cfg.formatNumber(p.pointsEarned)} pts`;
       const x2 = p.multiplier > 1 ? ` ×2 Superfavorito` : "";
       els.feedbackBreakdown.textContent = `${p.basePoints} base + ${p.speedBonus} velocidad${x2}`;
@@ -637,14 +678,18 @@
       els.feedbackEmoji.textContent = "⚡";
       els.feedbackTitle.textContent = "¡Acierto parcial!";
       els.feedbackPoints.textContent = `+${cfg.formatNumber(p.pointsEarned)} pts`;
-      const missedNote = p.missedPicks?.length ? ` · Te faltó: ${p.missedPicks.join(", ")}` : "";
+      const missedNote = p.missedPicks?.length
+        ? ` · Te faltó: ${p.missedPicks.map((n) => cfg.formatPlayerName(n)).join(", ")}`
+        : "";
       els.feedbackBreakdown.textContent = `Sin fallos${p.multiplier > 1 ? " (×2)" : ""}${missedNote}`;
     } else if (p.status === "wrong") {
       els.feedbackEmoji.textContent = "💀";
       els.feedbackTitle.textContent = "¡Fallaste!";
       els.feedbackPoints.textContent = "0 pts";
       els.feedbackBreakdown.textContent =
-        p.wrongPicks?.length > 0 ? `Marcaste erróneamente a: ${p.wrongPicks.join(", ")}` : "Selección incorrecta";
+        p.wrongPicks?.length > 0
+          ? `Marcaste erróneamente a: ${p.wrongPicks.map((n) => cfg.formatPlayerName(n)).join(", ")}`
+          : "Selección incorrecta";
     } else {
       els.feedbackEmoji.textContent = "⏱️";
       els.feedbackTitle.textContent = "¡Sin tiempo!";
@@ -652,11 +697,19 @@
       els.feedbackBreakdown.textContent = "No confirmaste tu voto a tiempo";
     }
 
+    if (curStreak >= 2) {
+      els.feedbackStreak.textContent = `🔥 Racha de ${curStreak} seguidas`;
+      els.feedbackStreak.classList.remove("hidden");
+    } else {
+      els.feedbackStreak.textContent = "";
+      els.feedbackStreak.classList.add("hidden");
+    }
+
     const trueOwners = (msg.reveal && msg.reveal.owners) || [];
     els.feedbackOwners.innerHTML = trueOwners
       .map((owner) => {
         const color = cfg.getColorForName(owner);
-        return `<span class="badge" style="border-color:${color};padding:8px 14px;font-size:0.95rem;">${cfg.escapeHtml(owner)}</span>`;
+        return `<span class="badge" style="border-color:${color};padding:8px 14px;font-size:0.95rem;">${cfg.escapeHtml(cfg.formatPlayerName(owner))}</span>`;
       })
       .join("");
 
@@ -671,13 +724,56 @@
     const me = leaderboard.find((entry) => entry.id === state.playerId);
     const rank = me ? me.rank : "-";
     const total = leaderboard.length;
-    if (me) state.score = me.score;
+    if (me) {
+      state.score = me.score;
+      state.currentStreak = Number(me.currentStreak ?? me.streak ?? state.currentStreak ?? 0);
+      state.maxStreak = Number(me.maxStreak ?? state.maxStreak ?? 0);
+    }
 
     const medals = { 1: "🥇", 2: "🥈", 3: "🥉" };
     els.podiumMedal.textContent = medals[rank] || "🎉";
     els.podiumTitle.textContent =
       rank === 1 ? "¡GANADOR DE PABLOTOK!" : rank === "-" ? "¡Fin de la tanda!" : `Has quedado #${rank} de ${total}`;
     els.podiumScore.textContent = `${cfg.formatNumber(state.score)} pts`;
+
+    // Mostrar los premios ganados por este jugador en concreto
+    const allAwards = Array.isArray(msg.awards) ? msg.awards : [];
+    const myNorm = cfg.normalizePlayerKey(state.playerName);
+    const myAwards = allAwards.filter((award) => {
+      const byId = Array.isArray(award.winnerIds) && state.playerId && award.winnerIds.includes(state.playerId);
+      const byName =
+        Array.isArray(award.winnerNames) &&
+        myNorm &&
+        award.winnerNames.some((n) => cfg.normalizePlayerKey(n) === myNorm);
+      return byId || byName;
+    });
+
+    if (myAwards.length > 0) {
+      els.podiumAwards.innerHTML =
+        `<div class="mobile-awards-heading">🏅 ${myAwards.length === 1 ? "Tu premio en esta partida" : "Tus premios en esta partida"}</div>` +
+        myAwards
+          .map((award) => {
+            const detailText =
+              Array.isArray(award.winnerNames) && award.winnerNames.length > 1
+                ? award.description || `${award.winnerDisplay} — ${award.statText}`
+                : award.statText || award.description || "";
+            return `
+            <div class="mobile-award-card" data-award-id="${cfg.escapeHtml(award.id || "")}">
+              <div class="mobile-award-top">
+                <span class="mobile-award-icon" aria-hidden="true">${cfg.escapeHtml(award.icon || "🏅")}</span>
+                <strong class="mobile-award-title">${cfg.escapeHtml(award.title || "Premio")}</strong>
+              </div>
+              <div class="mobile-award-stat">${cfg.escapeHtml(detailText)}</div>
+            </div>
+          `;
+          })
+          .join("");
+      els.podiumAwards.classList.remove("hidden");
+    } else {
+      els.podiumAwards.innerHTML = "";
+      els.podiumAwards.classList.add("hidden");
+    }
+
     els.podiumSubtitle.textContent =
       msg.remainingPoolCount > 0
         ? "¡Mira el podio en la TV! Esperando si el anfitrión lanza otra tanda sin repetir…"
@@ -722,6 +818,8 @@
       }
       state.roomCode = "";
       state.score = 0;
+      state.currentStreak = 0;
+      state.maxStreak = 0;
       setView("join");
       updateHeaderBadges();
     });
@@ -731,7 +829,11 @@
   function init() {
     bindEvents();
     const params = new URLSearchParams(window.location.search);
-    const paramRoom = (params.get("room") || "").trim().toUpperCase();
+    const paramRoom = (params.get("room") || "")
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, "")
+      .slice(0, 6);
     const paramName = (params.get("name") || "").trim();
     const saved = loadSession();
 
@@ -748,6 +850,12 @@
       joinRoom(saved.roomCode, saved.playerName, saved.playerId);
     } else {
       setView("join");
+      if (paramRoom && !paramName) {
+        // Viene de escanear QR: código ya rellenado, dejamos el foco listo en el nombre
+        setTimeout(() => {
+          els.nameInput.focus();
+        }, 40);
+      }
     }
   }
 

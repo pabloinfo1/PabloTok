@@ -619,6 +619,69 @@ button {
   background: rgba(0, 0, 0, 0.35);
   color: var(--cyan);
   font-size: 0.9rem;
+  word-break: break-all;
+}
+
+.room-code-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 24px;
+}
+
+.room-code-info {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  min-width: 0;
+}
+
+.qr-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 18px;
+  background: rgba(8, 10, 20, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+
+.qr-code-slot {
+  width: 176px;
+  height: 176px;
+  padding: 10px;
+  border-radius: 14px;
+  background: #ffffff;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+}
+
+.qr-code-slot svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  shape-rendering: crispEdges;
+}
+
+.qr-placeholder {
+  color: #334155;
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-align: center;
+  padding: 8px;
+}
+
+.qr-caption {
+  max-width: 176px;
+  font-size: 0.76rem;
+  line-height: 1.3;
+  color: var(--text-muted);
+  text-align: center;
+  font-weight: 600;
 }
 
 .players-lobby-section h3,
@@ -1505,6 +1568,110 @@ button {
   gap: 12px;
 }
 
+/* Visual streak badges (sin multiplicador de puntos) */
+.badge-streak {
+  background: linear-gradient(135deg, rgba(251, 146, 60, 0.28), rgba(239, 68, 68, 0.28));
+  border: 1px solid rgba(251, 146, 60, 0.72);
+  color: #fed7aa;
+  padding: 3px 9px;
+  font-size: 0.76rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  box-shadow: 0 0 14px rgba(251, 146, 60, 0.26);
+  white-space: nowrap;
+}
+
+/* Host Podium 9-Awards Grid */
+.podium-awards-section {
+  width: min(1060px, 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+.podium-awards-header {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+}
+
+.podium-awards-heading {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(1.35rem, 2.6vw, 1.85rem);
+  font-weight: 800;
+}
+
+.awards-grid {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 14px;
+}
+
+.award-card {
+  position: relative;
+  padding: 18px 20px;
+  border-radius: 18px;
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.065), rgba(14, 16, 28, 0.85));
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  animation: slideUpFade 0.4s ease both;
+  transition: transform 0.16s ease, border-color 0.16s ease;
+}
+
+.award-card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(37, 244, 238, 0.45);
+}
+
+.award-card-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.award-card-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  display: grid;
+  place-items: center;
+  font-size: 1.35rem;
+  flex-shrink: 0;
+}
+
+.award-card-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.05rem;
+  font-weight: 800;
+  color: var(--text);
+}
+
+.award-card-winner {
+  font-family: var(--font-display);
+  font-size: 1.15rem;
+  font-weight: 800;
+  color: var(--cyan);
+  line-height: 1.25;
+}
+
+.award-card-stat {
+  margin: 0;
+  font-size: 0.88rem;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
 .podium-actions-card {
   width: min(760px, 100%);
   padding: 24px;
@@ -1541,6 +1708,26 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  flex-wrap: wrap;
+}
+
+.player-topbar-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.player-name-pill {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.2);
+  color: #ffffff;
+  font-weight: 700;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .player-join-card,
@@ -1785,6 +1972,76 @@ button {
   line-height: 1;
 }
 
+.feedback-streak-badge {
+  margin-top: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 16px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, rgba(251, 146, 60, 0.32), rgba(239, 68, 68, 0.3));
+  border: 1.5px solid rgba(251, 146, 60, 0.85);
+  color: #ffedd5;
+  font-family: var(--font-display);
+  font-weight: 800;
+  font-size: 0.96rem;
+  box-shadow: 0 0 22px rgba(251, 146, 60, 0.35);
+  animation: popIn 0.28s ease;
+}
+
+/* Mobile Personal Awards on Podium */
+.mobile-awards-list {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 4px 0;
+  text-align: left;
+}
+
+.mobile-awards-heading {
+  font-family: var(--font-display);
+  font-size: 0.86rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--gold);
+  text-align: center;
+}
+
+.mobile-award-card {
+  padding: 13px 15px;
+  border-radius: 15px;
+  background: linear-gradient(145deg, rgba(251, 191, 36, 0.14), rgba(37, 244, 238, 0.08));
+  border: 1px solid rgba(251, 191, 36, 0.42);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  animation: popIn 0.3s ease;
+}
+
+.mobile-award-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mobile-award-icon {
+  font-size: 1.25rem;
+}
+
+.mobile-award-title {
+  font-family: var(--font-display);
+  font-size: 1rem;
+  color: #ffffff;
+}
+
+.mobile-award-stat {
+  font-size: 0.85rem;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
 .feedback-rank-box {
   display: flex;
   justify-content: space-between;
@@ -1847,7 +2104,18 @@ button {
 @media (max-width: 720px) {
   .landing-grid,
   .config-row-2,
-  .toggles-list {
+  .toggles-list,
+  .room-code-layout {
+    grid-template-columns: 1fr;
+    justify-items: center;
+  }
+
+  .qr-code-slot {
+    width: 156px;
+    height: 156px;
+  }
+
+  .awards-grid {
     grid-template-columns: 1fr;
   }
 

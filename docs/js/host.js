@@ -80,6 +80,8 @@
     backToPodiumBtn: document.getElementById("back-to-podium-btn"),
     lobbyRoomCode: document.getElementById("lobby-room-code"),
     lobbyJoinUrl: document.getElementById("lobby-join-url"),
+    lobbyQrCard: document.getElementById("lobby-qr-card"),
+    lobbyQrCode: document.getElementById("lobby-qr-code"),
     copyInviteBtn: document.getElementById("copy-invite-btn"),
     lobbyPlayerCount: document.getElementById("lobby-player-count"),
     lobbyPlayersGrid: document.getElementById("lobby-players-grid"),
@@ -151,6 +153,7 @@
     podiumBatchBadge: document.getElementById("podium-batch-badge"),
     podiumSessionMeta: document.getElementById("podium-session-meta"),
     podiumPedestals: document.getElementById("podium-pedestals"),
+    podiumAwardsSection: document.getElementById("podium-awards-section"),
     podiumAwards: document.getElementById("podium-awards"),
     podiumFullRanking: document.getElementById("podium-full-ranking"),
     continueBatchBtn: document.getElementById("continue-batch-btn"),
@@ -403,14 +406,49 @@
     }
   }
 
+  const PRODUCTION_PLAY_URL = "https://PabloTok.pabloinfo1.com/play.html";
+
+  function isLocalOrigin() {
+    const host = window.location.hostname;
+    return window.location.protocol === "file:" || host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+  }
+
   function buildJoinLink(roomCode) {
-    const base = new URL("./play.html", window.location.href);
-    base.searchParams.set("room", roomCode);
     const customWorker = new URLSearchParams(window.location.search).get("worker");
-    if (customWorker) {
-      base.searchParams.set("worker", customWorker);
+    if (isLocalOrigin()) {
+      const base = new URL("./play.html", window.location.href);
+      base.searchParams.set("room", roomCode);
+      if (customWorker) base.searchParams.set("worker", customWorker);
+      return base.toString();
     }
-    return base.toString();
+    const qs = new URLSearchParams({ room: roomCode });
+    if (customWorker) qs.set("worker", customWorker);
+    return `${PRODUCTION_PLAY_URL}?${qs.toString()}`;
+  }
+
+  function renderLobbyQr(joinUrl) {
+    if (!els.lobbyQrCode) return;
+    if (!joinUrl) {
+      els.lobbyQrCode.innerHTML = `<div class="qr-placeholder">Generando QR…</div>`;
+      return;
+    }
+    if (typeof window.qrcode === "function") {
+      try {
+        const qr = window.qrcode(0, "M");
+        qr.addData(joinUrl);
+        qr.make();
+        els.lobbyQrCode.innerHTML = qr.createSvgTag({ cellSize: 5, margin: 2, scalable: true });
+        const svg = els.lobbyQrCode.querySelector("svg");
+        if (svg) {
+          svg.setAttribute("role", "img");
+          svg.setAttribute("aria-label", `Código QR para unirse a la sala ${state.roomCode || ""}`);
+        }
+        return;
+      } catch (err) {
+        console.warn("[Host] Error generando código QR:", err);
+      }
+    }
+    els.lobbyQrCode.innerHTML = `<div class="qr-placeholder">QR no disponible</div>`;
   }
 
   function updateRoomCodeUI(code) {
@@ -420,10 +458,12 @@
     els.topbarRoomPill.classList.toggle("hidden", !code);
 
     if (code) {
-      const urlObj = new URL("./play.html", window.location.href);
-      els.lobbyJoinUrl.textContent = `${urlObj.host}${urlObj.pathname}?room=${code}`;
+      const joinLink = buildJoinLink(code);
+      els.lobbyJoinUrl.textContent = joinLink.replace(/^https?:\/\//i, "");
+      renderLobbyQr(joinLink);
     } else {
       els.lobbyJoinUrl.textContent = "—";
+      renderLobbyQr("");
     }
   }
 
@@ -478,7 +518,7 @@
           <label class="friend-pill ${checked ? "checked" : ""}" data-friend="${cfg.escapeHtml(friend)}">
             <input type="checkbox" value="${cfg.escapeHtml(friend)}" ${checked ? "checked" : ""} />
             <span class="dot" style="background:${color}"></span>
-            <span>${cfg.escapeHtml(friend)}</span>
+            <span>${cfg.escapeHtml(cfg.formatPlayerName(friend))}</span>
           </label>
         `;
       })
@@ -904,7 +944,7 @@
             playedCount: msg.playedCount || 0,
             remainingPoolCount: msg.remainingPoolCount ?? 0,
             totalRoundsPlayed: msg.totalRoundsPlayed || 0,
-            awards: msg.awards || {},
+            awards: Array.isArray(msg.awards) ? msg.awards : [],
           };
           if (state.isConfiguringNextBatch) {
             state.lastPodiumMsg = podiumSnapshot;
@@ -1024,7 +1064,7 @@
         return `
           <div class="player-chip ${p.connected ? "" : "offline"}">
             <span class="player-avatar" style="background:${color}">${cfg.escapeHtml(cfg.getInitials(p.name))}</span>
-            <span>${cfg.escapeHtml(p.name)}</span>
+            <span>${cfg.escapeHtml(cfg.formatPlayerName(p.name))}</span>
             ${p.connected ? "" : `<span style="font-size:0.74rem;color:var(--text-dim)">(offline)</span>`}
             <button type="button" class="kick-btn" data-kick-id="${cfg.escapeHtml(p.id)}" title="Expulsar jugador">×</button>
           </div>
@@ -1141,7 +1181,7 @@
         return `
           <div class="candidate-tag">
             <span class="player-avatar" style="background:${color}">${cfg.escapeHtml(cfg.getInitials(name))}</span>
-            <span>${cfg.escapeHtml(name)}</span>
+            <span>${cfg.escapeHtml(cfg.formatPlayerName(name))}</span>
           </div>
         `;
       })
@@ -1234,7 +1274,7 @@
               ${cfg.escapeHtml(cfg.getInitials(owner))}
             </span>
             <div>
-              <div>${cfg.escapeHtml(owner)}</div>
+              <div>${cfg.escapeHtml(cfg.formatPlayerName(owner))}</div>
               ${tags.length ? `<span class="owner-submeta">${cfg.escapeHtml(tags.join(" · "))}</span>` : ""}
             </div>
           </div>
@@ -1261,16 +1301,22 @@
           const icon = r.status === "exact" ? "✅" : r.status === "partial" ? "⚡" : "❌";
           const pickedText =
             r.selectedOwners && r.selectedOwners.length > 0
-              ? `Votó: ${r.selectedOwners.join(", ")}`
+              ? `Votó: ${r.selectedOwners.map((name) => cfg.formatPlayerName(name)).join(", ")}`
               : "No votó a tiempo";
-          const streakBadge = r.streak >= 2 ? ` <span class="badge badge-gold" style="padding:2px 8px;font-size:0.72rem;">🔥 x${r.streak}</span>` : "";
+          const curStreak = Number(r.currentStreak ?? r.streak ?? 0);
+          const streakBadge =
+            curStreak >= 2
+              ? ` <span class="badge badge-streak" title="Racha visual de ${curStreak} aciertos seguidos">🔥 ${curStreak}</span>`
+              : "";
           const color = cfg.getColorForIndex(r.colorIndex);
           return `
             <div class="result-row ${cfg.escapeHtml(r.status)}">
               <div style="display:flex;align-items:center;gap:12px;min-width:0;">
                 <span class="player-avatar" style="background:${color}">${cfg.escapeHtml(cfg.getInitials(r.name))}</span>
                 <div style="min-width:0;">
-                  <div style="font-weight:700;">${icon} ${cfg.escapeHtml(r.name)}${streakBadge}</div>
+                  <div style="font-weight:700;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <span>${icon} ${cfg.escapeHtml(cfg.formatPlayerName(r.name))}</span>${streakBadge}
+                  </div>
                   <div class="result-picks">${cfg.escapeHtml(pickedText)}</div>
                 </div>
               </div>
@@ -1296,12 +1342,17 @@
       .map((entry, idx) => {
         const rankStr = medals[idx] || `#${entry.rank}`;
         const color = cfg.getColorForIndex(entry.colorIndex);
+        const curStreak = Number(entry.currentStreak ?? entry.streak ?? 0);
+        const streakBadge =
+          curStreak >= 2
+            ? ` <span class="badge badge-streak" title="Racha de ${curStreak} aciertos seguidos">🔥 ${curStreak}</span>`
+            : "";
         return `
           <div class="leaderboard-row ${idx === 0 ? "top-1" : ""}">
-            <div style="display:flex;align-items:center;gap:10px;">
+            <div style="display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap;">
               <span class="leaderboard-rank">${rankStr}</span>
               <span class="player-avatar" style="background:${color}">${cfg.escapeHtml(cfg.getInitials(entry.name))}</span>
-              <span style="font-weight:700;">${cfg.escapeHtml(entry.name)}</span>
+              <span style="font-weight:700;">${cfg.escapeHtml(cfg.formatPlayerName(entry.name))}</span>${streakBadge}
             </div>
             <span class="leaderboard-score">${cfg.formatNumber(entry.score)} pts</span>
           </div>
@@ -1338,7 +1389,7 @@
         .map(
           (slot) => `
           <div class="pedestal rank-${slot.rank}">
-            <div class="pedestal-name">${cfg.escapeHtml(slot.entry.name)}</div>
+            <div class="pedestal-name">${cfg.escapeHtml(cfg.formatPlayerName(slot.entry.name))}</div>
             <div class="pedestal-score">${cfg.formatNumber(slot.entry.score)} pts</div>
             <div class="pedestal-block">${slot.medal}</div>
           </div>
@@ -1347,20 +1398,25 @@
         .join("");
     }
 
-    // Premios divertidos de la tanda
-    const awards = msg.awards || {};
-    const awardPills = [];
-    if (awards.bestStreak) {
-      awardPills.push(`<span class="badge badge-gold">🔥 Mejor racha: ${cfg.escapeHtml(awards.bestStreak.name)} (${awards.bestStreak.value})</span>`);
+    // Premios / títulos absurdos de la partida
+    const awardsList = Array.isArray(msg.awards) ? msg.awards : [];
+    if (els.podiumAwardsSection) {
+      els.podiumAwardsSection.classList.toggle("hidden", awardsList.length === 0);
     }
-    if (awards.fastest) {
-      const secs = (awards.fastest.valueMs / 1000).toFixed(1);
-      awardPills.push(`<span class="badge badge-cyan">⚡ Más rápido: ${cfg.escapeHtml(awards.fastest.name)} (${secs}s)</span>`);
-    }
-    if (awards.mostExact) {
-      awardPills.push(`<span class="badge badge-green">🎯 Más plenos: ${cfg.escapeHtml(awards.mostExact.name)} (${awards.mostExact.value})</span>`);
-    }
-    els.podiumAwards.innerHTML = awardPills.join("");
+    els.podiumAwards.innerHTML = awardsList
+      .map(
+        (award, idx) => `
+        <article class="award-card" data-award-id="${cfg.escapeHtml(award.id || "")}" style="animation-delay:${idx * 55}ms">
+          <div class="award-card-top">
+            <span class="award-card-icon" aria-hidden="true">${cfg.escapeHtml(award.icon || "🏅")}</span>
+            <h3 class="award-card-title">${cfg.escapeHtml(award.title || "Premio")}</h3>
+          </div>
+          <div class="award-card-winner">${cfg.escapeHtml(award.winnerDisplay || "")}</div>
+          <p class="award-card-stat">${cfg.escapeHtml(award.statText || award.description || "")}</p>
+        </article>
+      `
+      )
+      .join("");
 
     renderLeaderboard(els.podiumFullRanking, leaderboard);
 

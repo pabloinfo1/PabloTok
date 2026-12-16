@@ -17,7 +17,9 @@
         <span class="brand-mark" style="width: 32px; height: 32px; font-size: 1rem;">♪</span>
         <span class="brand-title" style="font-size: 1.2rem;">PabloTok</span>
       </a>
-      <div style="display: flex; align-items: center; gap: 8px;">
+      <div class="player-topbar-meta">
+        <span id="player-name-badge" class="badge player-name-pill hidden"></span>
+        <span id="player-streak-badge" class="badge badge-streak hidden">🔥 2</span>
         <span id="player-room-badge" class="badge badge-cyan hidden">----</span>
         <span id="player-score-badge" class="badge hidden">0 pts</span>
       </div>
@@ -153,6 +155,7 @@
         </div>
         <div id="p-feedback-points" class="feedback-points">+1.320 pts</div>
         <div id="p-feedback-breakdown" style="font-size: 0.88rem; color: var(--text-muted);"></div>
+        <div id="p-feedback-streak" class="feedback-streak-badge hidden"></div>
       </div>
 
       <div>
@@ -193,6 +196,7 @@
       <div id="p-podium-score" style="font-family: var(--font-display); font-size: 1.5rem; color: var(--cyan); font-weight: 800;">
         4.200 pts
       </div>
+      <div id="p-podium-awards" class="mobile-awards-list hidden"></div>
       <p id="p-podium-subtitle" style="color: var(--text-muted); margin: 0; font-size: 0.94rem;">
         ¡Fin de la tanda! Esperando si el anfitrión lanza otra ronda sin repetir…
       </p>

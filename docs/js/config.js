@@ -99,6 +99,37 @@
     return PLAYER_COLORS[hash % PLAYER_COLORS.length];
   }
 
+  const DEFAULT_PLAYER_EMOJI = "🎭";
+  const PLAYER_EMOJIS = {
+    imane: "🇲🇦",
+    fabiola: "🍆",
+    adriana: "♐",
+    aura: "📐",
+    macia: "🍺",
+    nicola: "🌱",
+    sergio: "🥊",
+    pablo: "🐧",
+  };
+
+  function normalizePlayerKey(name) {
+    return String(name || "")
+      .trim()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase();
+  }
+
+  function getPlayerEmoji(name) {
+    const key = normalizePlayerKey(name);
+    return PLAYER_EMOJIS[key] || DEFAULT_PLAYER_EMOJI;
+  }
+
+  function formatPlayerName(name) {
+    const clean = String(name || "").trim();
+    if (!clean) return DEFAULT_PLAYER_EMOJI;
+    return `${clean} ${getPlayerEmoji(clean)}`;
+  }
+
   function getInitials(name) {
     const parts = String(name || "?")
       .trim()
@@ -149,6 +180,11 @@
     PRODUCTION_WORKER_URL,
     LOCAL_WORKER_URL,
     PLAYER_COLORS,
+    PLAYER_EMOJIS,
+    DEFAULT_PLAYER_EMOJI,
+    normalizePlayerKey,
+    getPlayerEmoji,
+    formatPlayerName,
     getWorkerBaseUrl,
     setWorkerBaseUrl,
     getWsUrl,
