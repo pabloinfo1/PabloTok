@@ -1115,6 +1115,7 @@ export class GameRoom extends DurableObject {
     }
 
     // Sustituir in-place manteniendo el mismo número de ronda (ej. Ronda 2 / 5)
+    replacement.requiredCount = this.computeRequiredCount(replacement);
     this.stateData.batch[this.stateData.currentRoundIndex] = replacement;
     if (!this.stateData.playedIds.includes(replacement.id)) {
       this.stateData.playedIds.push(replacement.id);
@@ -1142,6 +1143,7 @@ export class GameRoom extends DurableObject {
       replacedType: currentRound.type,
       reason: String(reason || "unavailable"),
       autoReplaced: Boolean(auto),
+      requiredCount: sanitized.requiredCount,
       round: sanitized,
       candidates: this.stateData.config.activePlayers,
       totalConnected: connectedIds.size,
@@ -1150,8 +1152,23 @@ export class GameRoom extends DurableObject {
     });
   }
 
+  /**
+   * Calcula cuántas personas deben elegirse en la ronda filtrando estrictamente
+   * por los jugadores activos en la partida actual (sin revelar quiénes son).
+   */
+  computeRequiredCount(round) {
+    if (!round) return 1;
+    const activePlayers = Array.isArray(this.stateData.config.activePlayers)
+      ? this.stateData.config.activePlayers
+      : [];
+    const activeSet = new Set(activePlayers);
+    const effectiveOwners = (Array.isArray(round.owners) ? round.owners : []).filter((o) => activeSet.has(o));
+    return Math.max(1, effectiveOwners.length);
+  }
+
   sanitizeRoundForClient(round) {
     if (!round) return null;
+    const requiredCount = this.computeRequiredCount(round);
     return {
       id: round.id,
       type: round.type,
@@ -1163,6 +1180,7 @@ export class GameRoom extends DurableObject {
       title: round.title,
       authorName: round.authorName,
       isSuperFavorite: round.isSuperFavorite,
+      requiredCount,
       roundDuration: this.stateData.config.roundDuration,
       startedAt: this.stateData.roundStartedAt,
       endsAt: this.stateData.roundEndsAt,
@@ -1205,6 +1223,7 @@ export class GameRoom extends DurableObject {
 
     if (this.stateData.phase === "round" && currentRound) {
       snapshot.round = this.sanitizeRoundForClient(currentRound);
+      snapshot.requiredCount = snapshot.round.requiredCount;
       const connectedIds = this.getConnectedPlayerIds();
       const votedIds = Object.keys(this.stateData.currentVotes);
       snapshot.voteProgress = {
@@ -1266,6 +1285,7 @@ export class GameRoom extends DurableObject {
     }
 
     const round = this.stateData.batch[roundIndex];
+    round.requiredCount = this.computeRequiredCount(round);
     const durationMs = Math.max(10, Number(this.stateData.config.roundDuration) || 30) * 1000;
     const now = Date.now();
 
@@ -1296,6 +1316,7 @@ export class GameRoom extends DurableObject {
       batchNumber: this.stateData.batchNumber,
       roundNumber: roundIndex + 1,
       totalRounds: this.stateData.batch.length,
+      requiredCount: sanitized.requiredCount,
       round: sanitized,
       candidates: this.stateData.config.activePlayers,
       totalConnected: connectedIds.size,
@@ -1735,9 +1756,21 @@ export class GameRoom extends DurableObject {
       const activeSet = new Set(this.stateData.config.activePlayers);
       const rawSelection = Array.isArray(data.selectedOwners) ? data.selectedOwners : [];
       const cleanedSelection = [...new Set(rawSelection.filter((name) => activeSet.has(name)))];
+      const requiredCount = this.computeRequiredCount(activeRound);
 
-      if (cleanedSelection.length === 0) {
+      if (cleanedSelection.length < 1) {
         this.safeSend(ws, { type: "ERROR", code: "EMPTY_VOTE", message: "Selecciona al menos a un amigo antes de confirmar." });
+        return;
+      }
+      if (cleanedSelection.length > requiredCount) {
+        this.safeSend(ws, {
+          type: "ERROR",
+          code: "TOO_MANY_SELECTIONS",
+          message:
+            requiredCount === 1
+              ? "En esta ronda solo puedes elegir 1 persona."
+              : `En esta ronda puedes elegir como máximo ${requiredCount} personas.`,
+        });
         return;
       }
 

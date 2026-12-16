@@ -18,6 +18,7 @@
     timerInterval: null,
     phase: "join",
     currentRoundId: null,
+    requiredCount: 1,
     candidates: [],
     selectedOwners: new Set(),
     voteLocked: false,
@@ -55,6 +56,9 @@
     timerBar: document.getElementById("p-timer-bar"),
     voteQuestion: document.getElementById("p-vote-question"),
     voteHint: document.getElementById("p-vote-hint"),
+    requiredBanner: document.getElementById("p-required-banner"),
+    requiredText: document.getElementById("p-required-text"),
+    requiredProgress: document.getElementById("p-required-progress"),
     voteGridWrapper: document.getElementById("p-vote-grid-wrapper"),
     voteGrid: document.getElementById("p-vote-grid"),
     selectionSummary: document.getElementById("p-selection-summary"),
@@ -290,6 +294,7 @@
           renderVoteScreen({
             roundNumber: msg.roundNumber,
             totalRounds: msg.totalRounds,
+            requiredCount: msg.requiredCount ?? msg.round.requiredCount,
             round: msg.round,
             candidates: msg.candidates || [],
             myVote: msg.myVote || null,
@@ -310,11 +315,13 @@
         return;
       }
 
+      case "NEW_ROUND":
       case "ROUND_START": {
         vibrate(25);
         renderVoteScreen({
           roundNumber: msg.roundNumber,
           totalRounds: msg.totalRounds,
+          requiredCount: msg.requiredCount ?? msg.round?.requiredCount,
           round: msg.round,
           candidates: msg.candidates || [],
           myVote: null,
@@ -328,6 +335,7 @@
         renderVoteScreen({
           roundNumber: msg.roundNumber,
           totalRounds: msg.totalRounds,
+          requiredCount: msg.requiredCount ?? msg.round?.requiredCount,
           round: msg.round,
           candidates: msg.candidates || [],
           myVote: null,
@@ -405,13 +413,17 @@
       .join("");
   }
 
-  // ---------- Pantalla de votación multiselección ----------
-  function renderVoteScreen({ roundNumber, totalRounds, round, candidates, myVote }) {
+  // ---------- Pantalla de votación adaptativa (única o múltiple limitada) ----------
+  function renderVoteScreen({ roundNumber, totalRounds, requiredCount, round, candidates, myVote }) {
     setView("vote");
     state.currentRoundId = round?.id || null;
-    state.candidates = candidates;
-    state.selectedOwners = new Set(Array.isArray(myVote) ? myVote : []);
-    state.voteLocked = Boolean(myVote && myVote.length > 0);
+    state.candidates = Array.isArray(candidates) ? candidates : [];
+    const rawRequired = Math.max(1, Number(requiredCount ?? round?.requiredCount ?? 1) || 1);
+    state.requiredCount = state.candidates.length > 0 ? Math.min(rawRequired, state.candidates.length) : rawRequired;
+
+    const initialPicks = Array.isArray(myVote) ? myVote.slice(0, state.requiredCount) : [];
+    state.selectedOwners = new Set(initialPicks);
+    state.voteLocked = initialPicks.length > 0;
 
     els.roundBadge.textContent = `Ronda ${roundNumber} / ${totalRounds}`;
     els.superfavBadge.classList.toggle("hidden", !round.isSuperFavorite);
@@ -435,9 +447,9 @@
 
     // Construir cuadrícula adaptable (soporta 3, 5, 8 o más amigos)
     els.voteGrid.style.gridTemplateColumns =
-      candidates.length >= 9 ? "repeat(3, minmax(0, 1fr))" : "repeat(2, minmax(0, 1fr))";
+      state.candidates.length >= 9 ? "repeat(3, minmax(0, 1fr))" : "repeat(2, minmax(0, 1fr))";
 
-    els.voteGrid.innerHTML = candidates
+    els.voteGrid.innerHTML = state.candidates
       .map((friend) => {
         const color = cfg.getColorForName(friend);
         const isSelected = state.selectedOwners.has(friend);
@@ -460,21 +472,46 @@
       btn.addEventListener("click", () => {
         if (state.voteLocked) return;
         const owner = btn.dataset.owner;
+
+        if (state.requiredCount === 1) {
+          // Modo selección única (comportamiento tipo radio button)
+          if (state.selectedOwners.has(owner)) {
+            state.selectedOwners.delete(owner);
+          } else {
+            state.selectedOwners.clear();
+            state.selectedOwners.add(owner);
+          }
+          vibrate(12);
+          updateSelectionUI();
+          return;
+        }
+
+        // Modo selección múltiple limitada a requiredCount
         if (state.selectedOwners.has(owner)) {
           state.selectedOwners.delete(owner);
-          btn.classList.remove("selected");
-          btn.setAttribute("aria-pressed", "false");
-        } else {
-          state.selectedOwners.add(owner);
-          btn.classList.add("selected");
-          btn.setAttribute("aria-pressed", "true");
+          vibrate(10);
+          updateSelectionUI();
+          return;
         }
+
+        if (state.selectedOwners.size >= state.requiredCount) {
+          vibrate(20);
+          cfg.showToast(
+            `Máximo ${state.requiredCount} personas en esta ronda. Desmarca una para cambiar.`,
+            "info",
+            2200
+          );
+          return;
+        }
+
+        state.selectedOwners.add(owner);
         vibrate(12);
         updateSelectionUI();
       });
     });
 
     if (state.voteLocked) {
+      updateSelectionUI();
       lockVoteView([...state.selectedOwners]);
     } else {
       els.voteGridWrapper.classList.remove("hidden");
@@ -487,13 +524,52 @@
 
   function updateSelectionUI() {
     const selected = [...state.selectedOwners];
-    els.confirmVoteBtn.disabled = selected.length === 0;
-    if (selected.length === 0) {
-      els.selectionSummary.textContent = "Toca uno o varios amigos para votar";
-    } else if (selected.length === 1) {
-      els.selectionSummary.textContent = `Seleccionado: ${selected[0]}`;
+    const req = Math.max(1, state.requiredCount || 1);
+    const count = selected.length;
+    const isComplete = count === req;
+    const reachedCap = req >= 2 && count >= req;
+
+    // Sincronizar estado visual de todos los botones de la cuadrícula
+    els.voteGrid.querySelectorAll(".vote-option-btn").forEach((btn) => {
+      const owner = btn.dataset.owner;
+      const isSelected = state.selectedOwners.has(owner);
+      const isCapped = reachedCap && !isSelected;
+      btn.classList.toggle("selected", isSelected);
+      btn.classList.toggle("capped", isCapped);
+      btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
+      btn.setAttribute("aria-disabled", isCapped ? "true" : "false");
+    });
+
+    // Actualizar banner superior de instrucción y progreso en vivo
+    if (req === 1) {
+      els.requiredText.textContent = "👤 Elige 1 persona";
+      els.requiredProgress.textContent = `${count} / 1`;
+      els.requiredBanner.classList.remove("shared");
     } else {
-      els.selectionSummary.textContent = `${selected.length} seleccionados: ${selected.join(", ")}`;
+      els.requiredText.textContent = `👥 ¡TikTok compartido! Elige ${req} personas`;
+      els.requiredProgress.textContent = `Seleccionados: ${count} / ${req}`;
+      els.requiredBanner.classList.add("shared");
+    }
+    els.requiredBanner.classList.toggle("ready", isComplete);
+
+    // Botón Confirmar voto y resumen inferior
+    els.confirmVoteBtn.disabled = !isComplete;
+    if (req === 1) {
+      els.confirmVoteBtn.textContent = "Confirmar voto";
+      els.selectionSummary.textContent =
+        count === 0 ? "Elige 1 persona para votar" : `Seleccionado: ${selected[0]}`;
+    } else {
+      const missing = Math.max(0, req - count);
+      if (missing > 0) {
+        els.confirmVoteBtn.textContent = `Elige ${missing} más`;
+        els.selectionSummary.textContent =
+          count === 0
+            ? `Seleccionados: 0 / ${req}`
+            : `Seleccionados (${count}/${req}): ${selected.join(", ")}`;
+      } else {
+        els.confirmVoteBtn.textContent = `Confirmar voto (${req}/${req})`;
+        els.selectionSummary.textContent = `Listo: ${selected.join(", ")}`;
+      }
     }
   }
 
@@ -621,9 +697,9 @@
     });
 
     els.confirmVoteBtn.addEventListener("click", () => {
-      if (state.voteLocked || state.selectedOwners.size === 0) return;
+      if (state.voteLocked || state.selectedOwners.size !== state.requiredCount) return;
       vibrate(25);
-      const selectedOwners = [...state.selectedOwners];
+      const selectedOwners = [...state.selectedOwners].slice(0, state.requiredCount);
       const sent = sendWs({
         type: "SUBMIT_VOTE",
         roundId: state.currentRoundId,

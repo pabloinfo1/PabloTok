@@ -116,6 +116,7 @@
     // Ronda
     roundCounterBadge: document.getElementById("round-counter-badge"),
     roundTypeBadge: document.getElementById("round-type-badge"),
+    roundRequiredBadge: document.getElementById("round-required-badge"),
     roundSuperfavBadge: document.getElementById("round-superfav-badge"),
     roundTimerPill: document.getElementById("round-timer-pill"),
     roundTimerBar: document.getElementById("round-timer-bar"),
@@ -135,6 +136,7 @@
     stageReplacedNotice: document.getElementById("stage-replaced-notice"),
     stageHintBanner: document.getElementById("stage-hint-banner"),
     stageCandidatesList: document.getElementById("stage-candidates-list"),
+    stageCandidatesNote: document.getElementById("stage-candidates-note"),
 
     // Revelación
     revealRoundBadge: document.getElementById("reveal-round-badge"),
@@ -878,6 +880,7 @@
           renderRoundStart({
             roundNumber: msg.roundNumber,
             totalRounds: msg.totalRounds,
+            requiredCount: msg.requiredCount ?? msg.round.requiredCount,
             round: msg.round,
             candidates: msg.candidates || state.config.activePlayers,
             totalConnected: msg.voteProgress ? msg.voteProgress.totalConnected : countOnlinePlayers(msg.connectedPlayers),
@@ -933,6 +936,7 @@
         return;
       }
 
+      case "NEW_ROUND":
       case "ROUND_START": {
         state.consecutiveAutoSkips = 0;
         state.playedCount += 1;
@@ -1050,6 +1054,17 @@
 
     els.roundCounterBadge.textContent = `Ronda ${msg.roundNumber} / ${msg.totalRounds}`;
     els.roundSuperfavBadge.classList.toggle("hidden", !round.isSuperFavorite);
+
+    const requiredCount = Math.max(1, Number(msg.requiredCount ?? round.requiredCount ?? 1));
+    if (requiredCount === 1) {
+      els.roundRequiredBadge.textContent = "👤 Elige 1 persona";
+      els.roundRequiredBadge.classList.remove("shared");
+      els.stageCandidatesNote.textContent = "Elige 1 persona desde tu móvil.";
+    } else {
+      els.roundRequiredBadge.textContent = `👥 ¡Compartido! Elige ${requiredCount} personas`;
+      els.roundRequiredBadge.classList.add("shared");
+      els.stageCandidatesNote.innerHTML = `<strong>¡Compartido!</strong> Marca exactamente <strong>${requiredCount} personas</strong> desde tu móvil.`;
+    }
 
     const typeLabels = {
       video: "🎬 Vídeo TikTok",
